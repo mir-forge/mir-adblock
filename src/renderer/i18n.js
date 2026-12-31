@@ -1,0 +1,143 @@
+/**
+ * Tiny zh-CN / en message table for the panel.
+ *
+ * MIR's plugin API has no per-plugin i18n registry (plugins ship their own strings), so
+ * we follow MIR's UI language (`ctx.app.stores.settings.settings.language`) and fall back
+ * to `navigator.language`.
+ */
+
+import { ref } from 'vue';
+
+const MESSAGES = {
+  'zh-CN': {
+    title: '广告拦截',
+    subtitle: '请求拦截',
+    on: '已开启',
+    off: '已关闭',
+    refresh: '立即更新',
+    refreshing: '更新中…',
+    unsupported: '需要 MIR ≥ 0.3.177，当前版本不支持请求拦截',
+    unsupportedHint: '插件已加载，但 MIR 未暴露浏览器请求过滤钩子，因此不会拦截任何请求。升级 MIR 后重启即可生效。',
+    today: '今日拦截',
+    total: '累计',
+    rules: '规则',
+    updatedAt: '更新于',
+    never: '尚未更新',
+    builtin: '内置快照',
+    builtinHint: '当前使用内置最小快照，首次联网更新后替换为完整规则列表',
+    enabledSection: '开关',
+    enableLabel: '启用广告拦截',
+    enableDesc: '关闭后所有请求直接放行（引擎保留在内存中）',
+    sourcesSection: '规则源',
+    whitelistSection: '白名单（按站点放行）',
+    whitelistPlaceholder: '输入域名（如 example.com），回车添加',
+    temporary: '仅本次运行',
+    add: '添加',
+    remove: '删除',
+    clearTemp: '清除临时放行',
+    emptyWhitelist: '还没有白名单站点',
+    engineSection: '引擎状态',
+    engineReady: '已就绪',
+    engineNotReady: '未就绪',
+    status: '状态',
+    networkFilters: '网络规则',
+    engineBuiltin: '内置快照',
+    engineFull: '完整规则',
+    lastAttempt: '上次尝试',
+    lastError: '上次错误',
+    fetched: '已下载',
+    notFetched: '未下载',
+    disabledSource: '未启用',
+    sourceError: '失败',
+    proxyLine: '规则下载走浏览器会话（跟随 MIR 代理：{mode}）',
+    proxyDirect: '直连',
+    proxySystem: '系统',
+    proxyCustom: '自定义',
+    hookLine: 'MIR 已评估 {evaluated} 次请求，本插件拦截 {blocked} 次',
+    invalidHost: '域名格式不正确',
+    loading: '加载中…',
+    whitelistAdded: '已加入白名单：{host}',
+    whitelistExists: '已在白名单中：{host}'
+  },
+  en: {
+    title: 'Adblock',
+    subtitle: 'Request filtering',
+    on: 'On',
+    off: 'Off',
+    refresh: 'Update now',
+    refreshing: 'Updating…',
+    unsupported: 'Requires MIR ≥ 0.3.177 — request filtering is not available on this version',
+    unsupportedHint: 'The plugin loaded, but MIR does not expose the browser request-filter hook, so nothing is blocked. Upgrade MIR and restart.',
+    today: 'Today',
+    total: 'Total',
+    rules: 'Rules',
+    updatedAt: 'Updated',
+    never: 'Never updated',
+    builtin: 'Bundled snapshot',
+    builtinHint: 'Running on the minimal bundled snapshot; the first online update replaces it with full lists',
+    enabledSection: 'Switch',
+    enableLabel: 'Enable ad blocking',
+    enableDesc: 'When off, every request passes through (the engine stays in memory)',
+    sourcesSection: 'Filter lists',
+    whitelistSection: 'Allowlist (per site)',
+    whitelistPlaceholder: 'Enter a domain (e.g. example.com) and press Enter',
+    temporary: 'This run only',
+    add: 'Add',
+    remove: 'Remove',
+    clearTemp: 'Clear temporary',
+    emptyWhitelist: 'No allowlisted sites yet',
+    engineSection: 'Engine status',
+    engineReady: 'Ready',
+    engineNotReady: 'Not ready',
+    status: 'Status',
+    networkFilters: 'network',
+    engineBuiltin: 'Bundled snapshot',
+    engineFull: 'Full lists',
+    lastAttempt: 'Last attempt',
+    lastError: 'Last error',
+    fetched: 'Downloaded',
+    notFetched: 'Not downloaded',
+    disabledSource: 'Disabled',
+    sourceError: 'failed',
+    proxyLine: 'Lists are fetched through the browser session (follows MIR proxy: {mode})',
+    proxyDirect: 'direct',
+    proxySystem: 'system',
+    proxyCustom: 'custom',
+    hookLine: 'MIR evaluated {evaluated} requests, this plugin blocked {blocked}',
+    invalidHost: 'Invalid domain',
+    loading: 'Loading…',
+    whitelistAdded: 'Allowlisted: {host}',
+    whitelistExists: 'Already allowlisted: {host}'
+  }
+};
+
+export const locale = ref('zh-CN');
+
+export function detectLocale(ctx) {
+  try {
+    const lang = ctx?.app?.stores?.settings?.settings?.language;
+    if (lang === 'en' || lang === 'zh-CN') return lang;
+  } catch {
+    // ignore
+  }
+  const nav = typeof navigator !== 'undefined' ? String(navigator.language || '') : '';
+  return nav.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+}
+
+export function setLocale(next) {
+  locale.value = next === 'en' ? 'en' : 'zh-CN';
+}
+
+export function t(key, params) {
+  const table = MESSAGES[locale.value] || MESSAGES['zh-CN'];
+  let text = table[key];
+  if (text == null) text = MESSAGES['zh-CN'][key] ?? key;
+  if (params && typeof params === 'object') {
+    text = text.replace(/\{(\w+)\}/g, (_, name) => (params[name] == null ? '' : String(params[name])));
+  }
+  return text;
+}
+
+export function useI18n() {
+  return { locale, t };
+}
