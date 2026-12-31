@@ -910,6 +910,11 @@ test('validateSourceUrl accepts public http(s) lists and rejects everything else
   });
   assert.equal(validateSourceUrl('http://example.com/list.txt').ok, true);
   assert.equal(validateSourceUrl('  https://example.com/a.txt  ').ok, true);
+  // A public FQDN trailing dot is normalised to the bare host (stable id / dedupe), not rejected.
+  assert.deepEqual(validateSourceUrl('https://example.com./list.txt'), {
+    ok: true,
+    url: 'https://example.com/list.txt'
+  });
 
   const rejected = [
     '',
@@ -931,6 +936,15 @@ test('validateSourceUrl accepts public http(s) lists and rejects everything else
     'http://[::1]/list.txt',
     'http://intranet/list.txt',
     'http://printer.local/list.txt',
+    // trailing-dot FQDNs must not bypass the private-host check
+    'http://localhost./x.txt',
+    'http://sub.localhost./x',
+    'http://foo.local./x',
+    'http://printer.local./x',
+    'http://intranet./x',
+    'http://127.0.0.1./x',
+    'http://foo..com/x',
+    'http://.example.com/x',
     'https://user:pass@example.com/list.txt',
     'https://example.com/has space.txt',
     `https://example.com/${'a'.repeat(2100)}`
@@ -941,6 +955,12 @@ test('validateSourceUrl accepts public http(s) lists and rejects everything else
   assert.equal(isPrivateHostname('example.com'), false);
   assert.equal(isPrivateHostname('8.8.8.8'), false);
   assert.equal(isPrivateHostname('0.0.0.0'), true);
+  assert.equal(isPrivateHostname('localhost.'), true);
+  assert.equal(isPrivateHostname('SUB.LOCALHOST.'), true);
+  assert.equal(isPrivateHostname('foo.local.'), true);
+  assert.equal(isPrivateHostname('intranet.'), true);
+  assert.equal(isPrivateHostname('example.com.'), false);
+  assert.equal(isPrivateHostname('foo..com'), true);
 });
 
 test('custom source ids are generated in a safe charset and stay stable per URL', () => {
@@ -1110,6 +1130,44 @@ test('controller: add / remove custom source lifecycle (cache file, meta, engine
       controller.handleRequest({ url: 'https://custom-ads.example.com/a.js', resourceType: 'script' }),
       undefined
     );
+  });
+});
+
+test('controller: addSource keeps the source but reports the download error', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    const controller = new AdblockController({
+      store,
+      dataDir: dir,
+      fetchImpl: async () => {
+        throw new Error('network down');
+      }
+    });
+    await controller.init();
+    const added = await controller.addSource({ url: 'https://example.com/list.txt' });
+    assert.equal(added.added, true);
+    assert.match(added.id, CUSTOM_SOURCE_ID_RE);
+    assert.match(String(added.error), /network down/);
+    // the source stays in the list, enabled, with the error surfaced for the panel
+    const row = controller.getStatus().sources.find((s) => s.id === added.id);
+    assert.equal(row.enabled, true);
+    assert.match(String(row.error), /network down/);
+    // no cache file was written for the failed download
+    assert.equal(existsSync(join(dir, 'sources', `${added.id}.txt`)), false);
+
+    // HTTP error status (non-2xx) is reported the same way
+    const store2 = new AdblockStore({ kv: makeKv() });
+    store2.load();
+    const controller2 = new AdblockController({
+      store: store2,
+      dataDir: join(dir, 'second'),
+      fetchImpl: async () => fakeResponse('nope', { status: 404 })
+    });
+    await controller2.init();
+    const added2 = await controller2.addSource({ url: 'https://example.com/other.txt' });
+    assert.equal(added2.added, true);
+    assert.equal(added2.error, 'HTTP 404');
   });
 });
 
@@ -1328,6 +1386,7 @@ test('main entry: custom source / rules IPC channels are wired and map error cod
       assert.equal(added.data.added, true);
       assert.match(added.data.id, CUSTOM_SOURCE_ID_RE);
       assert.equal(added.data.state.sources.some((s) => s.id === added.data.id && s.custom && s.enabled), true);
+      assert.equal(added.data.error, null);
 
       const bad = await mock.handlers.get('adblock:source:add')({ url: 'file:///etc/passwd' });
       assert.deepEqual(bad, { ok: false, error: 'invalid-url' });
@@ -1362,6 +1421,7 @@ test('i18n: new custom-source / custom-rules strings exist in both locales', () 
     'sourceAddPlaceholder',
     'sourceAdd',
     'sourceAdded',
+    'sourceAddedFailed',
     'sourceRemoved',
     'invalidUrl',
     'duplicateUrl',

@@ -596,12 +596,14 @@ export class AdblockController {
     return this.enqueue(async () => {
       const { source } = this.store.addCustomSource({ url, name });
       const res = await this.fetchSource(source, { force: true });
-      if (res.error) {
-        this.meta.sources[source.id] = { ...(this.meta.sources[source.id] || {}), error: res.error };
+      const error = res.error || null;
+      if (error) {
+        this.meta.sources[source.id] = { ...(this.meta.sources[source.id] || {}), error };
       }
       await this.rebuildFromCache({ persist: true });
       await this.writeMeta(this.meta).catch(() => {});
-      return { id: source.id, added: true };
+      // `error` is non-null when the list was added but the first download failed.
+      return { id: source.id, added: true, error };
     });
   }
 

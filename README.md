@@ -116,7 +116,7 @@
 | `ublock-privacy` | 187 KB | 3,464 | **1,206** | 同上，主体是元素隐藏 |
 | `ublock-badware` | 271 KB | 6,979 | **4,535** | 恶意/欺诈域名，网络规则为主 |
 | `adguard-chinese` | 717 KB | 21,504 | **12,198** | AdGuard 中文（uBO 兼容版），多数行为元素隐藏 |
-| `adguard-base` | 6.83 MB | 161,863 | **85,443** | **体积大、编译慢（>1s）、确实会拖内存**，默认关 |
+| `adguard-base` | 6.83 MB | 161,863 | **85,443** | 体积大（6.8 MB）、编译约 0.3–0.6 s、内存约 +100 MB，默认关 |
 
 勾选 / 取消某个源会立刻用本地缓存重新编译（新勾选且本地没有缓存时先下载该源）。
 
@@ -127,8 +127,8 @@
 - 只接受 **公开的 http / https 地址**（拒绝 `file:` / `data:` 等 scheme、带凭据的 URL、本机与内网地址、单一主机名）；单条 URL 长度 ≤ 2048。
 - 源 id 由主进程按 URL 生成（`c_<hash>`，仅 `[a-z0-9_-]`），**不会**用渲染层传入的字符串拼文件名；重复 URL 直接拒绝（`duplicate-url`），最多 **20** 个自定义源（`too-many-sources`）。
 - 添加后立即用现有的 `fetchSource` 拉一次（同样适用 32 MB 单源上限、45s 超时、ETag / Last-Modified / 304、`sources/<id>.txt` 缓存）；删除时一并删 config 条目 + `sources/<id>.txt` + `engine-meta.json` 里该行，然后重建引擎。
-- 错误码：`invalid-url` / `duplicate-url` / `too-many-sources`（面板会映射成可读文案）。
-- 提示：uBO / AdGuard 系列表**主体往往是元素隐藏规则**，本插件只做网络拦截，所以勾选后实际生效的网络规则条数远小于文件行数（见上表）；AdGuard Base / Tracking 这类大源会让重编译从几百 ms 涨到 >1s，并明显拉高内存。
+- 错误码：`invalid-url` / `duplicate-url` / `too-many-sources`（面板会映射成可读文案）。添加成功但首次下载失败时仍保留该源并返回 `error`（面板提示「已添加但下载失败：…」，该行状态显示失败原因，可稍后点「立即更新」重试）。
+- 提示：uBO / AdGuard 系列表**主体往往是元素隐藏规则**，本插件只做网络拦截，所以勾选后实际生效的网络规则条数远小于文件行数（见上表）；单开 AdGuard Base 实测约 0.3–0.6 s 编译、内存约 +100 MB；若再叠加 18 万条级别的超大列表（如 AdGuard Tracking），合计可到 ~1.3 s 编译、`engine.bin` 13 MB、RSS 峰值约 590 MB（见「实测数据」）。
 
 ### 自定义规则（手动写 ABP 语法）
 
@@ -191,7 +191,7 @@ MPL-2.0 说明：
 3. 定时 / 手动刷新：逐源条件请求（`If-None-Match` / `If-Modified-Since`）→ 有变化则用所有已勾选源的缓存文本重新编译 → 原子写 `engine.bin` + `engine-meta.json` → 切换引擎引用。
 4. 卸载：`ctx.onDispose` 里调用钩子 dispose、清定时器、落盘计数。
 
-IPC 通道：`adblock:state`、`adblock:enabled`、`adblock:refresh`、`adblock:source:set`、`adblock:source:add`（`{url, name?}` → `{id, added, state}`）、`adblock:source:remove`（`{id}` → `{id, removed, state}`）、`adblock:rules:set`（`{text, enabled}` → `{enabled, lines, effective, skipped, cosmetic, unsupported, text, state}`）、`adblock:whitelist:add`、`adblock:whitelist:remove`、`adblock:whitelist:clear-temp`、`adblock:stats:flush`；状态变化后向渲染层推 `adblock:changed`。
+IPC 通道：`adblock:state`、`adblock:enabled`、`adblock:refresh`、`adblock:source:set`、`adblock:source:add`（`{url, name?}` → `{id, added, error, state}`，首次下载失败时 `error` 非空）、`adblock:source:remove`（`{id}` → `{id, removed, state}`）、`adblock:rules:set`（`{text, enabled}` → `{enabled, lines, effective, skipped, cosmetic, unsupported, text, state}`）、`adblock:whitelist:add`、`adblock:whitelist:remove`、`adblock:whitelist:clear-temp`、`adblock:stats:flush`；状态变化后向渲染层推 `adblock:changed`。
 
 ---
 
@@ -214,7 +214,7 @@ IPC 通道：`adblock:state`、`adblock:enabled`、`adblock:refresh`、`adblock:
 ```bash
 npm install
 npm run check    # node --check 语法检查
-npm test         # node:test 单元测试（44 项）
+npm test         # node:test 单元测试（45 项）
 npm run build    # Vite（渲染侧 → main.js + mir.css）+ esbuild（主进程 → main-main.js，内置打包 @ghostery/adblocker）
 ```
 

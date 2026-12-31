@@ -79,7 +79,7 @@ export const RULE_SOURCES = [
   {
     id: 'adguard-base',
     name: 'AdGuard Base (uBO)',
-    desc: 'AdGuard 基础过滤（uBO 兼容版）：网络规则约 8.5 万条，体积约 6.8 MB、编译慢（>1s）、确实会拖内存',
+    desc: 'AdGuard 基础过滤（uBO 兼容版）：网络规则约 8.5 万条，体积约 6.8 MB，编译约 0.3–0.6 s、内存约 +100 MB',
     url: 'https://filters.adtidy.org/extension/ublock/filters/2.txt',
     homepage: 'https://github.com/AdguardTeam/FiltersRegistry',
     defaultEnabled: false
@@ -140,16 +140,24 @@ export function isSafeSourceId(id) {
 // ---------------------------------------------------------------- URL validation
 
 function stripBrackets(hostname) {
-  return String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return String(hostname ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '') // [::1] → ::1
+    .replace(/\.+$/, ''); // FQDN trailing dot(s): "localhost." → "localhost"
 }
 
 /**
  * True for loopback / private / link-local / CGNAT targets and bare intranet names, so a
  * user-supplied list URL can never point the main process at the local machine or LAN.
+ *
+ * Trailing dots are stripped first, because `localhost.` / `foo.local.` / `intranet.` are
+ * valid FQDNs that resolve to exactly the same (private) targets.
  */
 export function isPrivateHostname(rawHost) {
   const host = stripBrackets(rawHost);
   if (!host) return true;
+  if (host.startsWith('.') || host.includes('..')) return true; // empty labels: ".foo" / "foo..bar"
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
   // Any IPv6 literal is rejected outright (loopback / ULA / link-local, and no public list
   // needs one); this also avoids partial IPv6 parsing.
@@ -190,6 +198,16 @@ export function validateSourceUrl(raw) {
   if (!parsed.hostname) return fail;
   if (parsed.username || parsed.password) return fail; // never persist credentials
   if (isPrivateHostname(parsed.hostname)) return fail;
+  // Normalise a public FQDN trailing dot ("example.com." → "example.com") so dedupe and the
+  // cached id stay stable; private / single-label hosts were already rejected above.
+  const host = stripBrackets(parsed.hostname);
+  if (host !== parsed.hostname) {
+    try {
+      parsed.hostname = host;
+    } catch {
+      return fail;
+    }
+  }
   return { ok: true, url: parsed.toString() };
 }
 

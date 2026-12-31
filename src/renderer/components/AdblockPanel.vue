@@ -131,12 +131,19 @@
             class="ma-area"
             rows="6"
             spellcheck="false"
+            :disabled="savingRules"
             :placeholder="t('customRulesPlaceholder')"
             @input="onRulesInput"
           ></textarea>
           <div class="ma-actions">
             <label class="ma-temp">
-              <input v-model="draftRulesEnabled" class="ma-check" type="checkbox" />
+              <input
+                v-model="draftRulesEnabled"
+                class="ma-check"
+                type="checkbox"
+                :disabled="savingRules"
+                @change="onRulesInput"
+              />
               <span>{{ t('customRulesEnable') }}</span>
             </label>
             <button class="ma-btn" type="button" :disabled="savingRules" @click="saveRules">
@@ -465,7 +472,9 @@ async function addSource() {
     if (res?.added) {
       draftSourceUrl.value = '';
       const added = (res.state?.sources || []).find((s) => s.id === res.id);
-      notify(t('sourceAdded', { name: added?.name || url }), 'success');
+      const label = added?.name || url;
+      if (res.error) notify(t('sourceAddedFailed', { name: label, error: res.error }), 'error');
+      else notify(t('sourceAdded', { name: label }), 'success');
     }
   } catch (err) {
     notify(sourceErrorText(err), 'error');
@@ -496,7 +505,10 @@ async function saveRules() {
   if (savingRules.value) return;
   savingRules.value = true;
   try {
-    const res = await invoke('adblock:rules:set', { text: draftRules.value, enabled: draftRulesEnabled.value });
+    // Send exactly what the UI shows right now (checkbox included).
+    const text = draftRules.value;
+    const enabled = draftRulesEnabled.value === true;
+    const res = await invoke('adblock:rules:set', { text, enabled });
     rulesDirty.value = false;
     if (res?.state) applyState(res.state);
     notify(t('customRulesSaved'), 'success');
