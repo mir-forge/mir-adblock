@@ -63,7 +63,7 @@
         <section class="ma-section">
           <h3 class="ma-h">{{ t('sourcesSection') }}</h3>
           <ul class="ma-list">
-            <li v-for="s in state.sources" :key="s.id" class="ma-row">
+            <li v-for="s in builtinSources" :key="s.id" class="ma-row">
               <label class="ma-check-row ma-check-row-inline">
                 <input
                   class="ma-check"
@@ -79,7 +79,72 @@
               </label>
               <span class="ma-row-state" :class="{ err: Boolean(s.error) }">{{ sourceStateText(s) }}</span>
             </li>
+            <li v-for="s in customSources" :key="s.id" class="ma-row">
+              <label class="ma-check-row ma-check-row-inline">
+                <input
+                  class="ma-check"
+                  type="checkbox"
+                  :checked="s.enabled"
+                  :disabled="!state.supported || pendingSource === s.id"
+                  @change="toggleSource(s, $event.target.checked)"
+                />
+                <span class="ma-check-main">
+                  <span class="ma-check-title">{{ s.name }}</span>
+                  <span class="ma-check-desc ma-row-url">{{ s.host || s.url }}</span>
+                </span>
+              </label>
+              <span class="ma-row-state" :class="{ err: Boolean(s.error) }">{{ sourceStateText(s) }}</span>
+              <button
+                class="ma-link ma-danger"
+                type="button"
+                :disabled="pendingSource === s.id"
+                @click="removeSource(s)"
+              >
+                {{ t('remove') }}
+              </button>
+            </li>
           </ul>
+          <div class="ma-add">
+            <input
+              v-model="draftSourceUrl"
+              class="ma-field"
+              type="text"
+              :placeholder="t('sourceAddPlaceholder')"
+              @keydown.enter="addSource"
+            />
+            <button
+              class="ma-btn"
+              type="button"
+              :disabled="!draftSourceUrl.trim() || addingSource"
+              @click="addSource"
+            >
+              {{ t('sourceAdd') }}
+            </button>
+          </div>
+        </section>
+
+        <!-- custom rules -->
+        <section class="ma-section">
+          <h3 class="ma-h">{{ t('customRulesSection') }}</h3>
+          <textarea
+            v-model="draftRules"
+            class="ma-area"
+            rows="6"
+            spellcheck="false"
+            :placeholder="t('customRulesPlaceholder')"
+            @input="onRulesInput"
+          ></textarea>
+          <div class="ma-actions">
+            <label class="ma-temp">
+              <input v-model="draftRulesEnabled" class="ma-check" type="checkbox" />
+              <span>{{ t('customRulesEnable') }}</span>
+            </label>
+            <button class="ma-btn" type="button" :disabled="savingRules" @click="saveRules">
+              {{ savingRules ? t('customRulesSaving') : t('customRulesSave') }}
+            </button>
+          </div>
+          <p class="ma-line ma-dim">{{ t('customRulesHint') }}</p>
+          <p class="ma-line">{{ customRulesStatsText }}</p>
         </section>
 
         <!-- allowlist -->
@@ -162,6 +227,7 @@ const state = reactive({
   stats: { today: 0, total: 0 },
   whitelist: [],
   sources: [],
+  customRules: { enabled: false, lines: 0, effective: 0, skipped: 0, text: '' },
   engine: {
     ready: false,
     builtin: true,
@@ -178,9 +244,15 @@ const state = reactive({
 const busy = ref(false);
 const toggling = ref(false);
 const adding = ref(false);
+const addingSource = ref(false);
+const savingRules = ref(false);
+const rulesDirty = ref(false);
 const pendingSource = ref(null);
 const draftHost = ref('');
 const draftTemporary = ref(false);
+const draftSourceUrl = ref('');
+const draftRules = ref('');
+const draftRulesEnabled = ref(false);
 
 let offChanged = null;
 let refreshTimer = null;
@@ -202,6 +274,16 @@ function isPanelVisible() {
 }
 
 const engine = computed(() => state.engine || {});
+const builtinSources = computed(() => (state.sources || []).filter((s) => !s.custom));
+const customSources = computed(() => (state.sources || []).filter((s) => s.custom));
+const customRulesStatsText = computed(() => {
+  const cr = state.customRules || {};
+  const base = t('customRulesStats', {
+    effective: formatNumber(cr.effective || 0),
+    skipped: formatNumber(cr.skipped || 0)
+  });
+  return cr.enabled ? base : `${t('customRulesDisabled')} · ${base}`;
+});
 const ruleTotal = computed(() => Number(engine.value?.ruleCount?.total) || 0);
 const hasTemporary = computed(() => (state.whitelist || []).some((w) => w.temporary));
 
@@ -275,6 +357,14 @@ function applyState(next) {
   state.stats = next.stats || { today: 0, total: 0 };
   state.whitelist = Array.isArray(next.whitelist) ? next.whitelist : [];
   state.sources = Array.isArray(next.sources) ? next.sources : [];
+  state.customRules = next.customRules && typeof next.customRules === 'object'
+    ? next.customRules
+    : { enabled: false, lines: 0, effective: 0, skipped: 0, text: '' };
+  // Never clobber what the user is typing: only sync the drafts while they are untouched.
+  if (!rulesDirty.value) {
+    draftRules.value = state.customRules.text || '';
+    draftRulesEnabled.value = state.customRules.enabled === true;
+  }
   if (next.engine) state.engine = next.engine;
   state.proxy = next.proxy || null;
   state.hookStats = next.hookStats || null;
@@ -353,6 +443,70 @@ async function removeHost(host) {
     if (res?.state) applyState(res.state);
   } catch (err) {
     notify(err?.message || 'adblock:whitelist:remove failed', 'error');
+  }
+}
+
+/** Map main-process error codes to readable text. */
+function sourceErrorText(err) {
+  const code = err?.message || '';
+  if (code === 'invalid-url') return t('invalidUrl');
+  if (code === 'duplicate-url') return t('duplicateUrl');
+  if (code === 'too-many-sources') return t('tooManySources', { max: 20 });
+  return code || 'adblock:source:add failed';
+}
+
+async function addSource() {
+  const url = draftSourceUrl.value.trim();
+  if (!url || addingSource.value) return;
+  addingSource.value = true;
+  try {
+    const res = await invoke('adblock:source:add', { url });
+    if (res?.state) applyState(res.state);
+    if (res?.added) {
+      draftSourceUrl.value = '';
+      const added = (res.state?.sources || []).find((s) => s.id === res.id);
+      notify(t('sourceAdded', { name: added?.name || url }), 'success');
+    }
+  } catch (err) {
+    notify(sourceErrorText(err), 'error');
+  } finally {
+    addingSource.value = false;
+  }
+}
+
+async function removeSource(source) {
+  if (pendingSource.value) return;
+  pendingSource.value = source.id;
+  try {
+    const res = await invoke('adblock:source:remove', { id: source.id });
+    if (res?.state) applyState(res.state);
+    if (res?.removed) notify(t('sourceRemoved'), 'info');
+  } catch (err) {
+    notify(err?.message || 'adblock:source:remove failed', 'error');
+  } finally {
+    pendingSource.value = null;
+  }
+}
+
+function onRulesInput() {
+  rulesDirty.value = true;
+}
+
+async function saveRules() {
+  if (savingRules.value) return;
+  savingRules.value = true;
+  try {
+    const res = await invoke('adblock:rules:set', { text: draftRules.value, enabled: draftRulesEnabled.value });
+    rulesDirty.value = false;
+    if (res?.state) applyState(res.state);
+    notify(t('customRulesSaved'), 'success');
+  } catch (err) {
+    const code = err?.message || '';
+    if (code === 'too-large') notify(t('rulesTooLarge'), 'error');
+    else if (code === 'too-many-lines') notify(t('rulesTooManyLines'), 'error');
+    else notify(code || 'adblock:rules:set failed', 'error');
+  } finally {
+    savingRules.value = false;
   }
 }
 

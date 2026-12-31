@@ -7,7 +7,7 @@
  * the request pipeline and calls our synchronous filter handler.
  */
 
-import { FiltersEngine, Request } from '@ghostery/adblocker';
+import { Config as AdblockerConfig, FiltersEngine, Request, parseFilters } from '@ghostery/adblocker';
 
 /**
  * Engine config: network filters only. Cosmetic filtering (element hiding / scriptlets)
@@ -60,6 +60,55 @@ export function countRules(engine) {
     };
   } catch {
     return { networkFilters: 0, cosmeticFilters: 0, total: 0 };
+  }
+}
+
+/**
+ * Same engine options, but with cosmetic parsing switched ON so we can *classify* the lines
+ * a user typed (how many are element-hiding rules the engine will never use) — analysis only,
+ * the real engine is still compiled with `ENGINE_OPTIONS`.
+ */
+const ANALYSIS_OPTIONS = Object.freeze({
+  ...ENGINE_OPTIONS,
+  loadCosmeticFilters: true,
+  loadGenericCosmeticsFilters: true
+});
+
+/** A line the user would consider "a rule": not blank, not a `!` comment, not a `[Adblock]` header. */
+function isUserRuleLine(line) {
+  if (!line) return false;
+  if (line.startsWith('!')) return false;
+  if (line.startsWith('[')) return false;
+  if (line === '#' || line.startsWith('# ')) return false;
+  return true;
+}
+
+/**
+ * Per-line statistics for a filter-list text, using @ghostery/adblocker's own `parseFilters`
+ * (the same parser `FiltersEngine.parse` uses), so `effective` is the exact number of network
+ * filters that will be compiled.
+ *
+ * Note: line-level counting is an approximation when a filter uses `\` continuations — the
+ * compiled count is exact, the "skipped" bucket is `lines - effective`.
+ *
+ * @returns {{ lines: number, effective: number, skipped: number, cosmetic: number, unsupported: number }}
+ */
+export function analyzeFilterText(text) {
+  const raw = String(text ?? '');
+  const userLines = raw.split(/\r?\n/).filter((line) => isUserRuleLine(line.trim()));
+  const total = userLines.length;
+  try {
+    const parsed = parseFilters(raw, new AdblockerConfig({ ...ANALYSIS_OPTIONS }));
+    const effective = parsed.networkFilters.length;
+    return {
+      lines: total,
+      effective,
+      skipped: Math.max(0, total - effective),
+      cosmetic: parsed.cosmeticFilters.length,
+      unsupported: parsed.notSupportedFilters.length
+    };
+  } catch {
+    return { lines: total, effective: 0, skipped: total, cosmetic: 0, unsupported: 0 };
   }
 }
 

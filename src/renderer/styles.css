@@ -280,6 +280,46 @@
   border-color: var(--accent, #5686fe);
 }
 
+.ma-area {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 96px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-sm, 5px);
+  background: var(--bg-secondary, #17171a);
+  color: var(--text-primary, #f9fafb);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.ma-area:focus {
+  border-color: var(--accent, #5686fe);
+}
+
+.ma-area::placeholder {
+  color: var(--text-tertiary, #6b7280);
+}
+
+.ma-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 0;
+}
+
+.ma-row-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
 .ma-temp {
   display: flex;
   align-items: center;

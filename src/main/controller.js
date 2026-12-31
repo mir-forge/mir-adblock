@@ -10,6 +10,7 @@ import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
+  analyzeFilterText,
   buildEngine,
   countRules,
   deserializeEngine,
@@ -19,7 +20,7 @@ import {
   serializeEngine
 } from '../shared/engine.js';
 import { BUILTIN_RULES, BUILTIN_SNAPSHOT_VERSION } from '../shared/builtin-rules.js';
-import { RULE_SOURCES, getSource } from '../shared/rules.js';
+import { allSources } from '../shared/rules.js';
 import { isWhitelisted } from '../shared/store.js';
 
 export const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -171,6 +172,8 @@ export class AdblockController {
     this.queue = Promise.resolve();
     this.lastError = null;
     this.disposed = false;
+    /** Memoised `analyzeFilterText()` result, keyed by the custom-rules text. */
+    this.customRulesCache = null;
   }
 
   /**
@@ -243,6 +246,40 @@ export class AdblockController {
     await fsp.rename(tmp, target);
   }
 
+  // ------------------------------------------------------------------ sources view
+
+  /** Built-in catalog ∪ user custom sources, each with a resolved `enabled` flag. */
+  allSources() {
+    return allSources(this.store.getConfig());
+  }
+
+  /** Resolve a source id against the merged view (never against raw renderer input). */
+  getSourceById(id) {
+    const key = typeof id === 'string' ? id : '';
+    return this.allSources().find((source) => source.id === key) || null;
+  }
+
+  /** The user's own filter lines, when the feature is enabled and the text is non-empty. */
+  customRulesText(config = this.store.getConfig()) {
+    if (config?.customRulesEnabled !== true) return '';
+    const text = typeof config.customRules === 'string' ? config.customRules : '';
+    return text.trim() ? text : '';
+  }
+
+  /** `{ enabled, lines, effective, skipped, cosmetic, unsupported, text }` for the panel. */
+  customRulesStats() {
+    const config = this.store.getConfig();
+    const text = typeof config.customRules === 'string' ? config.customRules : '';
+    const enabled = config.customRulesEnabled === true;
+    if (this.customRulesCache && this.customRulesCache.text === text) {
+      return { ...this.customRulesCache.stats, enabled };
+    }
+    const analyzed = analyzeFilterText(text);
+    const stats = { enabled, ...analyzed, text };
+    this.customRulesCache = { text, stats };
+    return { ...stats, enabled };
+  }
+
   // ------------------------------------------------------------------ engine lifecycle
 
   /** Build the bootstrap engine from the bundled snapshot (no network needed). */
@@ -263,11 +300,14 @@ export class AdblockController {
   async combinedFiltersText() {
     const config = this.store.getConfig();
     const parts = [];
-    for (const source of RULE_SOURCES) {
-      if (!config.sources?.[source.id]) continue;
+    for (const source of this.allSources()) {
+      if (!source.enabled) continue;
       const text = await this.readSourceText(source.id);
       if (text && text.trim()) parts.push(text);
     }
+    // User's own rules go last so their exceptions/overrides are parsed after the lists.
+    const customRules = this.customRulesText(config);
+    if (customRules) parts.push(customRules);
     return parts.join('\n');
   }
 
@@ -433,9 +473,24 @@ export class AdblockController {
     if (this.disposed) return { updated: false, reason: 'disposed' };
     const startedAt = this.now();
     this.meta.lastAttemptAt = startedAt;
-    const config = this.store.getConfig();
-    const enabled = RULE_SOURCES.filter((s) => config.sources?.[s.id]);
+    const enabled = this.allSources().filter((source) => source.enabled);
     if (!enabled.length) {
+      // A custom-rules-only setup has nothing to download but still recompiles below.
+      if (this.customRulesText()) {
+        try {
+          await this.rebuildFromCache({ persist: true });
+        } catch (err) {
+          this.meta.lastError = err?.message || String(err);
+        }
+        await this.writeMeta(this.meta).catch(() => {});
+        return {
+          updated: false,
+          builtin: this.meta.builtin,
+          ruleCount: this.meta.ruleCount,
+          sources: [],
+          error: this.meta.lastError
+        };
+      }
       this.meta.lastError = 'no-source-enabled';
       await this.writeMeta(this.meta).catch(() => {});
       return { updated: false, reason: 'no-source-enabled', sources: [] };
@@ -510,7 +565,7 @@ export class AdblockController {
 
   /** Toggle a source and recompile from cache (fetching if that source has no text yet). */
   async setSourceEnabled(id, enabled) {
-    const source = getSource(id);
+    const source = this.getSourceById(id);
     if (!source) throw new Error(`unknown source: ${id}`);
     // Same exclusive queue as refresh(): toggling while a scheduled refresh is rebuilding
     // must wait for it instead of writing engine.bin / engine-meta.json concurrently.
@@ -528,6 +583,56 @@ export class AdblockController {
       await this.rebuildFromCache({ persist: true });
       await this.writeMeta(this.meta).catch(() => {});
       return this.getStatus();
+    });
+  }
+
+  // ------------------------------------------------------------------ custom source / rules mutation
+
+  /**
+   * Add a user-supplied filter-list URL, download it right away and recompile.
+   * Throws `invalid-url` / `duplicate-url` / `too-many-sources` from the store.
+   */
+  async addSource({ url, name } = {}) {
+    return this.enqueue(async () => {
+      const { source } = this.store.addCustomSource({ url, name });
+      const res = await this.fetchSource(source, { force: true });
+      if (res.error) {
+        this.meta.sources[source.id] = { ...(this.meta.sources[source.id] || {}), error: res.error };
+      }
+      await this.rebuildFromCache({ persist: true });
+      await this.writeMeta(this.meta).catch(() => {});
+      return { id: source.id, added: true };
+    });
+  }
+
+  /** Remove a custom source (built-in sources cannot be removed) and recompile. */
+  async removeSource(id) {
+    const key = typeof id === 'string' ? id : '';
+    return this.enqueue(async () => {
+      const exists = (this.store.getConfig().customSources || []).some((source) => source.id === key);
+      if (!exists) return { id: key, removed: false };
+      this.store.removeCustomSource(key);
+      if (this.meta.sources && Object.prototype.hasOwnProperty.call(this.meta.sources, key)) {
+        delete this.meta.sources[key];
+      }
+      try {
+        await fsp.unlink(this.sourcePath(key));
+      } catch {
+        // already gone — nothing to clean up
+      }
+      await this.rebuildFromCache({ persist: true });
+      await this.writeMeta(this.meta).catch(() => {});
+      return { id: key, removed: true };
+    });
+  }
+
+  /** Save the user's own filter lines and recompile immediately. */
+  async setCustomRules({ text, enabled } = {}) {
+    return this.enqueue(async () => {
+      this.store.setCustomRules({ text, enabled });
+      await this.rebuildFromCache({ persist: true });
+      await this.writeMeta(this.meta).catch(() => {});
+      return this.customRulesStats();
     });
   }
 
@@ -564,18 +669,29 @@ export class AdblockController {
 
   getStatus() {
     const config = this.store.getConfig();
-    const sources = RULE_SOURCES.map((source) => {
+    const sources = this.allSources().map((source) => {
       const row = this.meta.sources?.[source.id] || {};
-      return {
+      const view = {
         id: source.id,
         name: source.name,
         desc: source.desc,
         homepage: source.homepage,
-        enabled: Boolean(config.sources?.[source.id]),
+        custom: source.custom,
+        enabled: source.enabled,
         fetchedAt: row.fetchedAt ?? null,
         bytes: row.bytes ?? 0,
         error: row.error ?? null
       };
+      // Built-in URLs stay in the main process; custom sources echo back the URL the user typed.
+      if (source.custom) {
+        view.url = source.url;
+        try {
+          view.host = new URL(source.url).host;
+        } catch {
+          view.host = '';
+        }
+      }
+      return view;
     });
     return {
       supported: this.supported,
@@ -583,6 +699,7 @@ export class AdblockController {
       stats: this.store.getStats(),
       whitelist: this.store.listWhitelist(),
       sources,
+      customRules: this.customRulesStats(),
       engine: {
         ready: Boolean(this.engine),
         builtin: Boolean(this.meta.builtin),

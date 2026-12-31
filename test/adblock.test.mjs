@@ -21,10 +21,28 @@ import {
   matchRequest,
   normalizeResourceType,
   countRules,
-  pageUrlOf
+  pageUrlOf,
+  analyzeFilterText
 } from '../src/shared/engine.js';
 import { BUILTIN_RULES, BUILTIN_RULE_COUNT } from '../src/shared/builtin-rules.js';
-import { RULE_SOURCES, defaultSourceState, normalizeSourceState } from '../src/shared/rules.js';
+import {
+  RULE_SOURCES,
+  RULE_SOURCE_IDS,
+  CUSTOM_SOURCE_ID_RE,
+  MAX_CUSTOM_SOURCES,
+  MAX_CUSTOM_RULES_BYTES,
+  MAX_CUSTOM_RULES_LINES,
+  allSources,
+  customSourceIdFor,
+  defaultSourceState,
+  isPrivateHostname,
+  normalizeCustomRulesText,
+  normalizeCustomSources,
+  normalizeSourceState,
+  uniqueCustomSourceId,
+  validateCustomRulesText,
+  validateSourceUrl
+} from '../src/shared/rules.js';
 import { AdblockController } from '../src/main/controller.js';
 import { activate, deactivate } from '../src/main/index.js';
 import { resolveAdblockDataDir } from '../src/shared/paths.js';
@@ -880,5 +898,494 @@ test('i18n: error / rule-count lines keep punctuation inside the locale table', 
   for (const key of ['lastErrorLine', 'ruleCountLine', 'sourceErrorText']) {
     assert.equal(/[：（），。]/.test(t(key, { error: 'x', total: '1', network: '1' })), false, key);
   }
+  setLocale(null);
+});
+
+// ---------------------------------------------------------------- custom sources
+
+test('validateSourceUrl accepts public http(s) lists and rejects everything else', () => {
+  assert.deepEqual(validateSourceUrl('https://easylist.to/easylist/easylist.txt'), {
+    ok: true,
+    url: 'https://easylist.to/easylist/easylist.txt'
+  });
+  assert.equal(validateSourceUrl('http://example.com/list.txt').ok, true);
+  assert.equal(validateSourceUrl('  https://example.com/a.txt  ').ok, true);
+
+  const rejected = [
+    '',
+    '   ',
+    'not a url',
+    'file:///etc/passwd',
+    'data:text/plain,||ads.example.com^',
+    'javascript:alert(1)',
+    'ftp://example.com/list.txt',
+    'http://localhost/list.txt',
+    'http://sub.localhost/list.txt',
+    'http://127.0.0.1/list.txt',
+    'http://127.1.2.3/list.txt',
+    'http://10.0.0.5/list.txt',
+    'http://172.20.1.1/list.txt',
+    'http://192.168.1.9/list.txt',
+    'http://169.254.1.1/list.txt',
+    'http://100.64.0.1/list.txt',
+    'http://[::1]/list.txt',
+    'http://intranet/list.txt',
+    'http://printer.local/list.txt',
+    'https://user:pass@example.com/list.txt',
+    'https://example.com/has space.txt',
+    `https://example.com/${'a'.repeat(2100)}`
+  ];
+  for (const url of rejected) {
+    assert.deepEqual(validateSourceUrl(url), { ok: false, error: 'invalid-url' }, url);
+  }
+  assert.equal(isPrivateHostname('example.com'), false);
+  assert.equal(isPrivateHostname('8.8.8.8'), false);
+  assert.equal(isPrivateHostname('0.0.0.0'), true);
+});
+
+test('custom source ids are generated in a safe charset and stay stable per URL', () => {
+  const url = 'https://example.com/list.txt';
+  const id = customSourceIdFor(url);
+  assert.match(id, CUSTOM_SOURCE_ID_RE);
+  assert.equal(id, customSourceIdFor(url));
+  assert.notEqual(id, customSourceIdFor('https://example.com/other.txt'));
+  // collision → deterministic suffix
+  const used = new Set([id]);
+  const next = uniqueCustomSourceId(url, used);
+  assert.match(next, CUSTOM_SOURCE_ID_RE);
+  assert.notEqual(next, id);
+  assert.equal(CUSTOM_SOURCE_ID_RE.test('../../evil'), false);
+  assert.equal(CUSTOM_SOURCE_ID_RE.test('c_with space'), false);
+});
+
+test('normalizeCustomSources drops invalid urls, dedupes and repairs ids', () => {
+  const out = normalizeCustomSources([
+    { id: 'c_good', url: 'https://example.com/a.txt', name: 'Mine', enabled: true },
+    { id: 'c_good', url: 'https://example.com/b.txt' }, // duplicate id → regenerated
+    { id: 'c_dup', url: 'https://example.com/a.txt' }, // duplicate url → dropped
+    { id: 'c_bad', url: 'file:///etc/passwd' },
+    { id: '../../evil', url: 'https://example.org/list.txt', enabled: false },
+    'nonsense'
+  ]);
+  assert.equal(out.length, 3);
+  assert.deepEqual(out[0], { id: 'c_good', name: 'Mine', url: 'https://example.com/a.txt', enabled: true });
+  assert.notEqual(out[1].id, 'c_good');
+  assert.match(out[1].id, CUSTOM_SOURCE_ID_RE);
+  assert.equal(out[1].name, 'example.com');
+  assert.equal(out[2].enabled, false);
+  assert.match(out[2].id, CUSTOM_SOURCE_ID_RE);
+  // cap at MAX_CUSTOM_SOURCES
+  const many = Array.from({ length: MAX_CUSTOM_SOURCES + 5 }, (_, i) => ({
+    url: `https://example.com/list-${i}.txt`
+  }));
+  assert.equal(normalizeCustomSources(many).length, MAX_CUSTOM_SOURCES);
+  assert.deepEqual(normalizeCustomSources(null), []);
+});
+
+test('normalizeConfig keeps customSources / customRules across saveConfig and migrates old data', () => {
+  // Old store payload (no new fields) → defaults filled, built-in toggles kept.
+  const old = normalizeConfig({ enabled: false, sources: { easylist: false }, whitelist: ['a.com'] });
+  assert.equal(old.enabled, false);
+  assert.equal(old.sources.easylist, false);
+  assert.equal(old.sources.easyprivacy, true);
+  assert.deepEqual(old.customSources, []);
+  assert.equal(old.customRules, '');
+  assert.equal(old.customRulesEnabled, false);
+  assert.deepEqual(old.whitelist, ['a.com']);
+  // Unknown keys (including bogus source toggles) are still dropped.
+  assert.deepEqual(Object.keys(normalizeSourceState({ easylist: false, bogus: true })), RULE_SOURCE_IDS);
+
+  const store = new AdblockStore({ kv: makeKv() });
+  store.load();
+  const { source } = store.addCustomSource({ url: 'https://example.com/list.txt', name: 'Mine' });
+  store.setCustomRules({ text: '||ads.example.com^', enabled: true });
+  // Every other write path goes through saveConfig → normalizeConfig; nothing may be wiped.
+  store.setEnabled(false);
+  store.setEnabled(true);
+  store.addWhitelist('example.com');
+  store.setSourceEnabled('easylist', false);
+  store.setSourceEnabled(source.id, false);
+  const cfg = store.getConfig();
+  assert.equal(cfg.customSources.length, 1);
+  assert.equal(cfg.customSources[0].id, source.id);
+  assert.equal(cfg.customSources[0].enabled, false);
+  assert.equal(cfg.customRulesEnabled, true);
+  assert.equal(cfg.customRules, '||ads.example.com^');
+  assert.deepEqual(cfg.whitelist, ['example.com']);
+  assert.equal(cfg.sources.easylist, false);
+});
+
+test('store.addCustomSource rejects invalid / duplicate / over-limit urls', () => {
+  const store = new AdblockStore({ kv: makeKv() });
+  store.load();
+  assert.throws(() => store.addCustomSource({ url: 'file:///etc/passwd' }), /invalid-url/);
+  assert.throws(() => store.addCustomSource({ url: '' }), /invalid-url/);
+  const { source } = store.addCustomSource({ url: 'https://example.com/list.txt', id: '../../evil' });
+  assert.match(source.id, CUSTOM_SOURCE_ID_RE);
+  assert.equal(source.enabled, true);
+  assert.throws(() => store.addCustomSource({ url: 'https://example.com/list.txt' }), /duplicate-url/);
+  for (let i = 1; i < MAX_CUSTOM_SOURCES; i += 1) {
+    store.addCustomSource({ url: `https://example.com/list-${i}.txt` });
+  }
+  assert.equal(store.getConfig().customSources.length, MAX_CUSTOM_SOURCES);
+  assert.throws(() => store.addCustomSource({ url: 'https://example.com/one-too-many.txt' }), /too-many-sources/);
+  assert.equal(store.removeCustomSource(source.id).removed, true);
+  assert.equal(store.removeCustomSource(source.id).removed, false);
+  assert.equal(store.getConfig().customSources.length, MAX_CUSTOM_SOURCES - 1);
+  assert.throws(() => store.setSourceEnabled('c_missing', true), /unknown-source/);
+});
+
+test('allSources merges built-ins and custom sources with resolved enabled flags', () => {
+  const cfg = normalizeConfig({
+    sources: { easylist: false },
+    customSources: [{ url: 'https://example.com/list.txt', name: 'Custom', enabled: true }]
+  });
+  const merged = allSources(cfg);
+  assert.equal(merged.length, RULE_SOURCE_IDS.length + 1);
+  assert.equal(merged[0].custom, false);
+  assert.equal(merged[0].enabled, false);
+  const custom = merged.find((s) => s.custom);
+  assert.equal(custom.name, 'Custom');
+  assert.equal(custom.url, 'https://example.com/list.txt');
+  assert.equal(custom.enabled, true);
+  // `allSources()` is a main-process helper (it carries urls); getStatus() strips them later.
+  assert.equal(typeof merged[0].url, 'string');
+  assert.equal(normalizeConfig(null).customSources.length, 0);
+});
+
+test('controller: add / remove custom source lifecycle (cache file, meta, engine)', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    store.saveConfig({
+      sources: { ...defaultSourceState(), easylist: false, easyprivacy: false, 'peter-lowe': false }
+    });
+    const fetched = [];
+    const fetchImpl = async (url) => {
+      fetched.push(url);
+      return fakeResponse('||custom-ads.example.com^', { status: 200, headers: { ETag: '"c1"' } });
+    };
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl });
+    await controller.init();
+    controller.setSupported(true);
+
+    const added = await controller.addSource({ url: 'https://example.com/list.txt', name: 'My list' });
+    assert.equal(added.added, true);
+    assert.match(added.id, CUSTOM_SOURCE_ID_RE);
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0], 'https://example.com/list.txt');
+    assert.equal(existsSync(join(dir, 'sources', `${added.id}.txt`)), true);
+
+    // fresh status: custom source carries url/host, built-in sources never do
+    const status = controller.getStatus();
+    const custom = status.sources.find((s) => s.id === added.id);
+    assert.equal(custom.custom, true);
+    assert.equal(custom.url, 'https://example.com/list.txt');
+    assert.equal(custom.host, 'example.com');
+    assert.equal(custom.enabled, true);
+    assert.equal(custom.bytes, '||custom-ads.example.com^'.length);
+    assert.equal(status.sources.filter((s) => !s.custom).every((s) => !('url' in s)), true);
+    assert.equal(status.engine.builtin, false);
+    assert.equal(
+      controller.handleRequest({ url: 'https://custom-ads.example.com/a.js', resourceType: 'script' }),
+      'block'
+    );
+
+    const meta = JSON.parse(await readFile(join(dir, 'engine-meta.json'), 'utf8'));
+    assert.equal(meta.sources[added.id].etag, '"c1"');
+
+    // duplicate + invalid urls are rejected with explicit codes
+    await assert.rejects(() => controller.addSource({ url: 'https://example.com/list.txt' }), /duplicate-url/);
+    await assert.rejects(() => controller.addSource({ url: 'http://127.0.0.1/x.txt' }), /invalid-url/);
+
+    // removing deletes config entry, cache file and meta row, then recompiles
+    const removed = await controller.removeSource(added.id);
+    assert.deepEqual(removed, { id: added.id, removed: true });
+    assert.equal(existsSync(join(dir, 'sources', `${added.id}.txt`)), false);
+    assert.equal(store.getConfig().customSources.length, 0);
+    const metaAfter = JSON.parse(await readFile(join(dir, 'engine-meta.json'), 'utf8'));
+    assert.equal('sources' in metaAfter.sources && added.id in metaAfter.sources, false);
+    assert.equal(controller.getStatus().engine.builtin, true);
+    assert.equal(
+      controller.handleRequest({ url: 'https://custom-ads.example.com/a.js', resourceType: 'script' }),
+      undefined
+    );
+  });
+});
+
+test('controller: source ids from the renderer are only ever looked up (no path traversal)', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl: async () => fakeResponse('x') });
+    await controller.init();
+    assert.equal(controller.getSourceById('../../etc/passwd'), null);
+    await assert.rejects(() => controller.setSourceEnabled('../../etc/passwd', true), /unknown source/);
+    assert.deepEqual(await controller.removeSource('../../etc/passwd'), { id: '../../etc/passwd', removed: false });
+    // built-in ids cannot be removed either
+    assert.deepEqual(await controller.removeSource('easylist'), { id: 'easylist', removed: false });
+    assert.equal(store.getConfig().customSources.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------- custom rules syntax
+
+function matches(engine, url, { sourceUrl = 'https://page.example.org/', resourceType = 'script' } = {}) {
+  return matchRequest(engine, { url, sourceUrl, resourceType }).block;
+}
+
+test('custom rules: ABP syntax actually compiles and matches', () => {
+  // 1) domain anchor
+  const anchor = buildEngine('||ads.example.com^');
+  assert.equal(matches(anchor, 'https://ads.example.com/x.js'), true);
+  assert.equal(matches(anchor, 'https://example.com/x.js'), false);
+
+  // 2) wildcard in the path
+  const wildcard = buildEngine('||example.com/ads/*');
+  assert.equal(matches(wildcard, 'https://example.com/ads/banner.png', { resourceType: 'image' }), true);
+  assert.equal(matches(wildcard, 'https://example.com/logo.png', { resourceType: 'image' }), false);
+
+  // 3) bare substring pattern
+  const substring = buildEngine('example.com');
+  assert.equal(matches(substring, 'https://cdn.example.net/example.com/a.js'), true);
+  assert.equal(matches(substring, 'https://cdn.example.net/other.js'), false);
+
+  // 4) @@ exception wins over a blocking rule
+  const exception = buildEngine(['||example.com^', '@@||example.com^'].join('\n'));
+  assert.equal(matches(exception, 'https://sub.example.com/a.js'), false);
+
+  // 5) regex rule
+  const regex = buildEngine('/banner\\d+/');
+  assert.equal(matches(regex, 'https://cdn.example.net/banner123.gif', { resourceType: 'image' }), true);
+  assert.equal(matches(regex, 'https://cdn.example.net/logo.gif', { resourceType: 'image' }), false);
+
+  // 6) $third-party
+  const thirdParty = buildEngine('||tracker.example.com^$third-party');
+  assert.equal(matches(thirdParty, 'https://tracker.example.com/t.js', { sourceUrl: 'https://news.example.org/' }), true);
+  assert.equal(matches(thirdParty, 'https://tracker.example.com/t.js', { sourceUrl: 'https://tracker.example.com/' }), false);
+
+  // 7) resource type options
+  const onlyScript = buildEngine('||assets.example.com^$script');
+  assert.equal(matches(onlyScript, 'https://assets.example.com/a.js', { resourceType: 'script' }), true);
+  assert.equal(matches(onlyScript, 'https://assets.example.com/a.png', { resourceType: 'image' }), false);
+  const onlyImage = buildEngine('||assets.example.com^$image');
+  assert.equal(matches(onlyImage, 'https://assets.example.com/a.png', { resourceType: 'image' }), true);
+  assert.equal(matches(onlyImage, 'https://assets.example.com/a.js', { resourceType: 'script' }), false);
+
+  // 8) $domain=
+  const byDomain = buildEngine('||ads.example.net^$domain=foo.com');
+  assert.equal(matches(byDomain, 'https://ads.example.net/a.js', { sourceUrl: 'https://foo.com/page' }), true);
+  assert.equal(matches(byDomain, 'https://ads.example.net/a.js', { sourceUrl: 'https://bar.com/page' }), false);
+
+  // 9) $important overrides an exception
+  const important = buildEngine(['||ads.example.com^$important', '@@||ads.example.com^'].join('\n'));
+  assert.equal(matches(important, 'https://ads.example.com/x.js'), true);
+});
+
+test('analyzeFilterText counts effective lines and skips cosmetics / unsupported syntax', () => {
+  const text = [
+    '! comment line',
+    '||ads.example.com^',
+    '||example.com/ads/*',
+    '@@||allowed.example.com^',
+    '/banner\\d+/',
+    '||example.com^$third-party',
+    'example.com##.ad-banner',
+    '#@#.ad-banner',
+    'example.com#?#div:has(.ad)',
+    'example.com#$#body { overflow: auto }',
+    'example.com#%#//scriptlet("x")',
+    'example.com##+js(abort-on-property-read, ads)',
+    'example.com$$script[tag-content="ads"]',
+    'not a valid filter $nonsense-option',
+    ''
+  ].join('\n');
+  const stats = analyzeFilterText(text);
+  assert.equal(stats.lines, 13); // comment + blanks excluded
+  assert.equal(stats.effective, 5);
+  assert.equal(stats.skipped, 8);
+  // classified by @ghostery/adblocker's own parser: 3 cosmetics + 5 unsupported/adguard-syntax
+  assert.equal(stats.cosmetic, 3);
+  assert.equal(stats.unsupported, 5);
+  assert.equal(stats.effective + stats.cosmetic + stats.unsupported <= stats.lines, true);
+  // garbage never throws
+  assert.doesNotThrow(() => analyzeFilterText('###\n$$$\n[[[\n$domain=\n\u0000'));
+  assert.deepEqual(analyzeFilterText('').effective, 0);
+});
+
+test('validateCustomRulesText enforces size and line limits', () => {
+  assert.equal(validateCustomRulesText('||ads.example.com^').ok, true);
+  assert.deepEqual(validateCustomRulesText(`||a.example.com^\n`.repeat(MAX_CUSTOM_RULES_LINES + 1)), {
+    ok: false,
+    error: 'too-many-lines'
+  });
+  const big = 'a'.repeat(MAX_CUSTOM_RULES_BYTES + 1);
+  assert.deepEqual(validateCustomRulesText(big), { ok: false, error: 'too-large' });
+  // loading path truncates instead of throwing
+  assert.equal(normalizeCustomRulesText(big).length <= MAX_CUSTOM_RULES_BYTES, true);
+  const manyLines = normalizeCustomRulesText('||a.example.com^\n'.repeat(MAX_CUSTOM_RULES_LINES + 500));
+  assert.equal(manyLines.split('\n').length, MAX_CUSTOM_RULES_LINES);
+  assert.equal(normalizeCustomRulesText('a\r\nb').split('\n').length, 2);
+  assert.equal(normalizeCustomRulesText(undefined), '');
+});
+
+test('controller: custom rules are merged, applied, reported and can be turned off', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    store.saveConfig({
+      sources: { ...defaultSourceState(), easylist: false, easyprivacy: false, 'peter-lowe': false }
+    });
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl: async () => fakeResponse('x') });
+    await controller.init();
+    controller.setSupported(true);
+
+    const rules = [
+      '||ads.example.com^',
+      '||example.com/ads/*',
+      '@@||allowed.example.com^',
+      '||tracker.example.com^$third-party',
+      'example.com##.ad-banner',
+      'example.com$$script[tag-content="x"]'
+    ].join('\n');
+    const stats = await controller.setCustomRules({ text: rules, enabled: true });
+    assert.equal(stats.enabled, true);
+    assert.equal(stats.effective, 4);
+    assert.equal(stats.skipped, 2);
+    assert.equal(controller.getStatus().customRules.effective, 4);
+    assert.equal(controller.getStatus().engine.builtin, false);
+
+    // combinedFiltersText() really contains the user's rules
+    const combined = await controller.combinedFiltersText();
+    assert.match(combined, /\|\|ads\.example\.com\^/);
+    assert.match(combined, /@\|\|allowed\.example\.com\^/);
+
+    assert.equal(matches(controller.engine, 'https://ads.example.com/a.js'), true);
+    assert.equal(matches(controller.engine, 'https://allowed.example.com/a.js'), false);
+    assert.equal(
+      controller.handleRequest({ url: 'https://example.com/ads/banner.png', resourceType: 'image' }),
+      'block'
+    );
+
+    // oversized rules are rejected with explicit codes and nothing is saved
+    await assert.rejects(
+      () => controller.setCustomRules({ text: 'a'.repeat(MAX_CUSTOM_RULES_BYTES + 1), enabled: true }),
+      /too-large/
+    );
+    await assert.rejects(
+      () => controller.setCustomRules({ text: '||a.example.com^\n'.repeat(MAX_CUSTOM_RULES_LINES + 1), enabled: true }),
+      /too-many-lines/
+    );
+    assert.equal(store.getConfig().customRules, rules);
+
+    // turning the feature off removes the user rules from the engine but keeps the text
+    const off = await controller.setCustomRules({ text: rules, enabled: false });
+    assert.equal(off.enabled, false);
+    assert.equal(controller.getStatus().customRules.enabled, false);
+    assert.equal(
+      controller.handleRequest({ url: 'https://ads.example.com/a.js', resourceType: 'script' }),
+      undefined
+    );
+    assert.equal((await controller.combinedFiltersText()).includes('||ads.example.com^'), false);
+    assert.equal(store.getConfig().customRules, rules);
+  });
+});
+
+test('controller: disabling custom rules leaves the other sources working', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    const fetchImpl = async () => fakeResponse(SAMPLE_FILTERS, { status: 200 });
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl });
+    await controller.init();
+    controller.setSupported(true);
+    await controller.refresh({ force: true });
+    await controller.setCustomRules({ text: '||only-custom.example.com^', enabled: true });
+    assert.equal(matches(controller.engine, 'https://only-custom.example.com/a.js'), true);
+    assert.equal(matches(controller.engine, 'https://doubleclick.net/ad.js'), true);
+
+    await controller.setCustomRules({ text: '||only-custom.example.com^', enabled: false });
+    assert.equal(matches(controller.engine, 'https://only-custom.example.com/a.js'), false);
+    assert.equal(matches(controller.engine, 'https://doubleclick.net/ad.js'), true);
+    assert.equal(controller.getStatus().engine.builtin, false);
+  });
+});
+
+test('main entry: custom source / rules IPC channels are wired and map error codes', async () => {
+  await withTempDir(async (dir) => {
+    process.env.MIR_ADBLOCK_DATA_DIR = dir;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => fakeResponse('||ipc-custom.example.com^', { status: 200 });
+    try {
+      const mock = makeMockCtx(dir);
+      await activate(mock.ctx);
+      for (const channel of ['adblock:source:add', 'adblock:source:remove', 'adblock:rules:set']) {
+        assert.equal(typeof mock.handlers.get(channel), 'function', channel);
+      }
+
+      const added = await mock.handlers.get('adblock:source:add')({ url: 'https://example.com/list.txt' });
+      assert.equal(added.ok, true);
+      assert.equal(added.data.added, true);
+      assert.match(added.data.id, CUSTOM_SOURCE_ID_RE);
+      assert.equal(added.data.state.sources.some((s) => s.id === added.data.id && s.custom && s.enabled), true);
+
+      const bad = await mock.handlers.get('adblock:source:add')({ url: 'file:///etc/passwd' });
+      assert.deepEqual(bad, { ok: false, error: 'invalid-url' });
+      const dup = await mock.handlers.get('adblock:source:add')({ url: 'https://example.com/list.txt' });
+      assert.deepEqual(dup, { ok: false, error: 'duplicate-url' });
+
+      const rules = await mock.handlers.get('adblock:rules:set')({ text: '||ads.example.com^\nexample.com##.ad', enabled: true });
+      assert.equal(rules.ok, true);
+      assert.equal(rules.data.effective, 1);
+      assert.equal(rules.data.skipped, 1);
+      assert.equal(rules.data.state.customRules.effective, 1);
+      assert.equal(rules.data.state.customRules.text.includes('||ads.example.com^'), true);
+      const tooLarge = await mock.handlers.get('adblock:rules:set')({ text: 'a'.repeat(MAX_CUSTOM_RULES_BYTES + 1), enabled: true });
+      assert.deepEqual(tooLarge, { ok: false, error: 'too-large' });
+
+      const removed = await mock.handlers.get('adblock:source:remove')({ id: added.data.id });
+      assert.equal(removed.ok, true);
+      assert.equal(removed.data.removed, true);
+      assert.equal(removed.data.state.sources.some((s) => s.id === added.data.id), false);
+
+      mock.disposers.forEach((fn) => fn());
+      await deactivate();
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete process.env.MIR_ADBLOCK_DATA_DIR;
+    }
+  });
+});
+
+test('i18n: new custom-source / custom-rules strings exist in both locales', () => {
+  const keys = [
+    'sourceAddPlaceholder',
+    'sourceAdd',
+    'sourceAdded',
+    'sourceRemoved',
+    'invalidUrl',
+    'duplicateUrl',
+    'tooManySources',
+    'customRulesSection',
+    'customRulesPlaceholder',
+    'customRulesEnable',
+    'customRulesSave',
+    'customRulesSaved',
+    'customRulesHint',
+    'customRulesStats',
+    'customRulesDisabled',
+    'rulesTooLarge',
+    'rulesTooManyLines'
+  ];
+  setLocale('zh-CN');
+  const zh = keys.map((key) => t(key));
+  setLocale('en');
+  const en = keys.map((key) => t(key));
+  for (let i = 0; i < keys.length; i += 1) {
+    assert.notEqual(zh[i], keys[i], `zh-CN missing key: ${keys[i]}`);
+    assert.notEqual(en[i], keys[i], `en missing key: ${keys[i]}`);
+    assert.equal(/[：（），。]/.test(en[i]), false, `full-width punctuation in en: ${keys[i]}`);
+  }
+  assert.match(t('customRulesStats', { effective: '3', skipped: '1' }), /3.*1/);
   setLocale(null);
 });

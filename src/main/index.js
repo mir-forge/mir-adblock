@@ -176,6 +176,33 @@ export async function activate(ctx) {
   );
 
   ctx.ipc.registerHandler(
+    'adblock:source:add',
+    wrap(async (params = {}) => {
+      const res = await controller.addSource({ url: params?.url, name: params?.name });
+      await pushState();
+      return { ...res, state: await buildState() };
+    })
+  );
+
+  ctx.ipc.registerHandler(
+    'adblock:source:remove',
+    wrap(async (params = {}) => {
+      const res = await controller.removeSource(String(params?.id || ''));
+      await pushState();
+      return { ...res, state: await buildState() };
+    })
+  );
+
+  ctx.ipc.registerHandler(
+    'adblock:rules:set',
+    wrap(async (params = {}) => {
+      const stats = await controller.setCustomRules({ text: params?.text, enabled: params?.enabled });
+      await pushState();
+      return { ...stats, state: await buildState() };
+    })
+  );
+
+  ctx.ipc.registerHandler(
     'adblock:whitelist:add',
     wrap(async (params = {}) => {
       const res = store.addWhitelist(params?.host, { temporary: Boolean(params?.temporary) });

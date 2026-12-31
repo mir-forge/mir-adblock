@@ -8,7 +8,17 @@
  * snapshot (`this.config`) and a counter — disk writes are debounced via `flushStats()`.
  */
 
-import { normalizeSourceState } from './rules.js';
+import {
+  MAX_CUSTOM_SOURCES,
+  RULE_SOURCE_IDS,
+  normalizeCustomRulesText,
+  normalizeCustomSources,
+  normalizeSourceName,
+  normalizeSourceState,
+  uniqueCustomSourceId,
+  validateCustomRulesText,
+  validateSourceUrl
+} from './rules.js';
 
 export const STORE_KEYS = {
   config: 'config',
@@ -18,6 +28,9 @@ export const STORE_KEYS = {
 export const DEFAULT_CONFIG = {
   enabled: true,
   sources: null, // filled by normalizeSourceState()
+  customSources: [], // [{ id, name, url, enabled }] — user-added filter-list URLs
+  customRulesEnabled: false,
+  customRules: '', // raw ABP filter lines typed by the user
   whitelist: [], // permanent hostnames
   sessionWhitelist: [] // temporary hostnames, cleared on activation (i.e. on MIR restart)
 };
@@ -75,7 +88,13 @@ export function normalizeConfig(raw) {
   };
   return {
     enabled: src.enabled !== false,
+    // Only catalog ids survive here; custom source toggles live inside `customSources`.
     sources: normalizeSourceState(src.sources),
+    // Explicitly re-validated on every saveConfig() — `saveConfig` goes through this function,
+    // so a field missing here would be wiped by the next whitelist / toggle write.
+    customSources: normalizeCustomSources(src.customSources),
+    customRulesEnabled: src.customRulesEnabled === true,
+    customRules: normalizeCustomRulesText(src.customRules),
     whitelist: dedupe(src.whitelist),
     sessionWhitelist: dedupe(src.sessionWhitelist)
   };
@@ -137,8 +156,56 @@ export class AdblockStore {
   }
 
   setSourceEnabled(id, enabled) {
-    const sources = { ...this.config.sources, [id]: enabled !== false };
-    return this.saveConfig({ sources });
+    if (RULE_SOURCE_IDS.includes(id)) {
+      const sources = { ...this.config.sources, [id]: enabled !== false };
+      return this.saveConfig({ sources });
+    }
+    const customSources = this.config.customSources || [];
+    if (!customSources.some((source) => source.id === id)) throw new Error('unknown-source');
+    return this.saveConfig({
+      customSources: customSources.map((source) =>
+        source.id === id ? { ...source, enabled: enabled !== false } : source
+      )
+    });
+  }
+
+  // ------------------------------------------------------------------ custom sources
+
+  /**
+   * Add a user-supplied filter-list URL. The id is generated here (never taken from the
+   * caller) so it is always safe to use as `sources/<id>.txt`.
+   * @returns {{ source: { id: string, name: string, url: string, enabled: boolean }, added: true }}
+   */
+  addCustomSource(input = {}) {
+    const check = validateSourceUrl(input?.url);
+    if (!check.ok) throw new Error('invalid-url');
+    const url = check.url;
+    const customSources = this.config.customSources || [];
+    if (customSources.some((source) => source.url === url)) throw new Error('duplicate-url');
+    if (customSources.length >= MAX_CUSTOM_SOURCES) throw new Error('too-many-sources');
+    const id = uniqueCustomSourceId(url, new Set(customSources.map((source) => source.id)));
+    const source = { id, name: normalizeSourceName(input?.name, url), url, enabled: true };
+    this.saveConfig({ customSources: [...customSources, source] });
+    return { source, added: true };
+  }
+
+  removeCustomSource(id) {
+    const customSources = this.config.customSources || [];
+    const next = customSources.filter((source) => source.id !== id);
+    if (next.length === customSources.length) return { id, removed: false };
+    this.saveConfig({ customSources: next });
+    return { id, removed: true };
+  }
+
+  // ------------------------------------------------------------------ custom rules
+
+  /** Save the user's own filter lines. Rejects oversized input instead of truncating. */
+  setCustomRules({ text, enabled } = {}) {
+    const check = validateCustomRulesText(text);
+    if (!check.ok) throw new Error(check.error);
+    const nextEnabled = typeof enabled === 'boolean' ? enabled : this.config.customRulesEnabled === true;
+    this.saveConfig({ customRules: check.text, customRulesEnabled: nextEnabled });
+    return { text: this.config.customRules, enabled: this.config.customRulesEnabled };
   }
 
   /** @returns {{ host: string, added: boolean, temporary: boolean }} */
