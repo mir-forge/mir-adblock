@@ -1,16 +1,16 @@
 import AdblockPanel from './components/AdblockPanel.vue';
 import { setPluginContext } from './api';
-import { detectLocale, setLocale, t } from './i18n';
+import { t } from './i18n';
 import './styles.css';
 
 export function activate(ctx) {
   setPluginContext(ctx);
-  setLocale(detectLocale(ctx));
 
   ctx.panels.registerGlobal({
     id: 'mir-adblock',
-    label: t('title'),
-    subtitle: t('subtitle'),
+    // Functions (not strings) so the sidebar entry follows MIR's UI language changes.
+    label: () => t('title'),
+    subtitle: () => t('subtitle'),
     icon: '🛡',
     order: 52,
     component: AdblockPanel

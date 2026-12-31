@@ -20,12 +20,15 @@ import {
   serializeEngine,
   matchRequest,
   normalizeResourceType,
-  countRules
+  countRules,
+  pageUrlOf
 } from '../src/shared/engine.js';
 import { BUILTIN_RULES, BUILTIN_RULE_COUNT } from '../src/shared/builtin-rules.js';
 import { RULE_SOURCES, defaultSourceState, normalizeSourceState } from '../src/shared/rules.js';
 import { AdblockController } from '../src/main/controller.js';
+import { activate, deactivate } from '../src/main/index.js';
 import { resolveAdblockDataDir } from '../src/shared/paths.js';
+import { t, setLocale } from '../src/renderer/i18n.js';
 
 // ---------------------------------------------------------------- helpers
 
@@ -491,4 +494,391 @@ test('controller writes only expected files into the data dir', async () => {
     const entries = (await readdir(dir)).sort();
     assert.deepEqual(entries, ['engine-meta.json', 'engine.bin', 'sources']);
   });
+});
+
+// ---------------------------------------------------------------- P1: frameUrl
+
+test('pageUrlOf prefers frameUrl, then sourceUrl / referrer / initiator', () => {
+  assert.equal(pageUrlOf({ frameUrl: 'https://a.example.com/', referrer: 'https://b.example.com/' }), 'https://a.example.com/');
+  assert.equal(pageUrlOf({ sourceUrl: 'https://b.example.com/' }), 'https://b.example.com/');
+  assert.equal(pageUrlOf({ referrer: 'https://c.example.com/' }), 'https://c.example.com/');
+  assert.equal(pageUrlOf({ initiator: 'https://d.example.com/' }), 'https://d.example.com/');
+  assert.equal(pageUrlOf({}), '');
+  assert.equal(pageUrlOf(null), '');
+  // frameUrl wins over the other keys (MIR fills it with details.referrer || frame.url)
+  assert.equal(
+    pageUrlOf({ frameUrl: 'https://page.example.com/', sourceUrl: 'https://old.example.com/', referrer: 'https://r.example.com/' }),
+    'https://page.example.com/'
+  );
+});
+
+test('engine: $third-party and $domain= rules match through frameUrl', () => {
+  const engine = buildEngine(
+    ['||tracker.example.net^$third-party', '||ads.example.org^$domain=news.example.com'].join('\n')
+  );
+
+  // real hook shape: url / resourceType / webContentsId / tabId / frameUrl
+  const thirdParty = matchRequest(engine, {
+    url: 'https://tracker.example.net/t.js',
+    resourceType: 'script',
+    webContentsId: 12,
+    tabId: 3,
+    frameUrl: 'https://news.example.com/article'
+  });
+  assert.equal(thirdParty.block, true);
+
+  // same-site frameUrl → not third party → allowed
+  const firstParty = matchRequest(engine, {
+    url: 'https://tracker.example.net/t.js',
+    resourceType: 'script',
+    webContentsId: 12,
+    tabId: 3,
+    frameUrl: 'https://tracker.example.net/page'
+  });
+  assert.equal(firstParty.block, false);
+
+  // $domain= only applies on the listed page, which we only know via frameUrl
+  assert.equal(
+    matchRequest(engine, {
+      url: 'https://ads.example.org/banner.js',
+      resourceType: 'script',
+      webContentsId: 12,
+      tabId: 3,
+      frameUrl: 'https://news.example.com/article'
+    }).block,
+    true
+  );
+  assert.equal(
+    matchRequest(engine, {
+      url: 'https://ads.example.org/banner.js',
+      resourceType: 'script',
+      webContentsId: 12,
+      tabId: 3,
+      frameUrl: 'https://other.example.com/article'
+    }).block,
+    false
+  );
+});
+
+test('controller: page-domain whitelist works with the real hook shape (frameUrl only)', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    const controller = new AdblockController({ store, dataDir: dir });
+    await controller.init();
+    controller.setSupported(true);
+
+    const details = {
+      url: 'https://doubleclick.net/ad.js',
+      resourceType: 'script',
+      webContentsId: 12,
+      tabId: 3,
+      frameUrl: 'https://news.example.com/article'
+    };
+
+    assert.equal(controller.handleRequest(details), 'block');
+
+    // allowlisting the PAGE domain (only present in frameUrl) must let the request through
+    store.addWhitelist('news.example.com');
+    assert.equal(controller.handleRequest(details), undefined);
+    assert.equal(store.getStats().today, 1);
+
+    store.removeWhitelist('news.example.com');
+    assert.equal(controller.handleRequest(details), 'block');
+    assert.equal(store.getStats().today, 2);
+
+    // a frameUrl that is NOT allowlisted still blocks
+    store.addWhitelist('other.example.com');
+    assert.equal(controller.handleRequest(details), 'block');
+  });
+});
+
+// ---------------------------------------------------------------- P2: size cap / tmp / mutex
+
+function streamResponse(chunks, { headers = {} } = {}) {
+  const encoder = new TextEncoder();
+  let index = 0;
+  let cancelled = false;
+  return {
+    status: 200,
+    headers: {
+      get: (name) => {
+        const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase());
+        return key ? headers[key] : null;
+      }
+    },
+    body: {
+      getReader: () => ({
+        read: async () => {
+          if (cancelled || index >= chunks.length) return { done: true, value: undefined };
+          return { done: false, value: encoder.encode(chunks[index++]) };
+        },
+        cancel: async () => {
+          cancelled = true;
+          return true;
+        },
+        releaseLock: () => {}
+      })
+    },
+    get cancelled() {
+      return cancelled;
+    },
+    text: async () => {
+      throw new Error('streaming path should be used');
+    }
+  };
+}
+
+test('fetchSource: Content-Length over the cap aborts before reading the body', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    let aborted = false;
+    let readCalled = false;
+    const fetchImpl = async () => ({
+      status: 200,
+      headers: { get: (name) => (name.toLowerCase() === 'content-length' ? String(64 * 1024 * 1024) : null) },
+      body: {
+        getReader: () => {
+          readCalled = true;
+          return { read: async () => ({ done: true }), cancel: async () => {}, releaseLock: () => {} };
+        }
+      },
+      text: async () => {
+        readCalled = true;
+        return 'x';
+      }
+    });
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl });
+    await controller.init();
+    // spy on the abort signal
+    const originalFetch = controller.fetchImpl;
+    controller.fetchImpl = (url, init) => {
+      init.signal?.addEventListener?.('abort', () => {
+        aborted = true;
+      });
+      return originalFetch(url, init);
+    };
+    const res = await controller.refresh({ force: true });
+    assert.equal(readCalled, false, 'body must not be read when Content-Length exceeds the cap');
+    assert.equal(aborted, true, 'the request should be aborted on over-limit Content-Length');
+    assert.match(JSON.stringify(res.sources), /response too large/);
+  });
+});
+
+test('fetchSource: streamed body is cancelled once it crosses the byte cap', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    // 33 chunks of 1 MB each → crosses the 32 MB cap while streaming
+    const big = 'a'.repeat(1024 * 1024);
+    const chunks = Array.from({ length: 33 }, () => big);
+    const resObj = streamResponse(chunks, { headers: {} });
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl: async () => resObj });
+    await controller.init();
+    const res = await controller.refresh({ force: true });
+    assert.equal(resObj.cancelled, true, 'stream should be cancelled after crossing the cap');
+    assert.match(JSON.stringify(res.sources), /response too large/);
+    // nothing cached for the oversized source
+    assert.equal(existsSync(join(dir, 'sources', 'easylist.txt')), false);
+  });
+});
+
+test('setSourceEnabled shares the exclusive queue with refresh (no concurrent rebuilds)', async () => {
+  await withTempDir(async (dir) => {
+    const store = new AdblockStore({ kv: makeKv() });
+    store.load();
+    const order = [];
+    let releaseFetch;
+    const gate = new Promise((r) => {
+      releaseFetch = r;
+    });
+    const fetchImpl = async () => {
+      order.push('fetch-start');
+      await gate;
+      order.push('fetch-end');
+      return fakeResponse(SAMPLE_FILTERS, { status: 200 });
+    };
+    const controller = new AdblockController({ store, dataDir: dir, fetchImpl });
+    await controller.init();
+
+    const refreshPromise = controller.refresh({ force: true });
+    // starts the fetch and then blocks inside the exclusive queue
+    await new Promise((r) => setTimeout(r, 10));
+    const togglePromise = controller.setSourceEnabled('easylist-china', false);
+    // the toggle must not start before the refresh finishes
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ['fetch-start']);
+
+    releaseFetch();
+    const [refreshRes, toggleStatus] = await Promise.all([refreshPromise, togglePromise]);
+    assert.equal(refreshRes.updated, true);
+    // 3 enabled sources → 3 fetches, all from the refresh; the toggle added none
+    assert.deepEqual(order, [
+      'fetch-start',
+      'fetch-end',
+      'fetch-start',
+      'fetch-end',
+      'fetch-start',
+      'fetch-end'
+    ]);
+    assert.equal(toggleStatus.sources.find((s) => s.id === 'easylist-china').enabled, false);
+    assert.equal(toggleStatus.engine.builtin, false);
+
+    // no leftover temp files from concurrent writes
+    const rootEntries = await readdir(dir);
+    assert.equal(rootEntries.some((name) => name.endsWith('.tmp')), false);
+    const sourceEntries = await readdir(join(dir, 'sources'));
+    assert.equal(sourceEntries.some((name) => name.endsWith('.tmp')), false);
+  });
+});
+
+// ---------------------------------------------------------------- P2/P3: main entry integration
+
+function makeMockCtx(dir, { withHook = true, hookStatsKey = 'mir-adblock' } = {}) {
+  const kv = new Map();
+  const handlers = new Map();
+  const logs = [];
+  const timers = { intervals: [], timeouts: [] };
+  const disposers = [];
+  let filter = null;
+  const ctx = {
+    pluginId: 'mir-adblock',
+    version: '0.1.0',
+    store: { get: (k) => kv.get(k), set: (k, v) => kv.set(k, v), delete: (k) => kv.delete(k) },
+    paths: { userData: dir, home: dir, pluginsDir: dir, pluginDir: dir },
+    logger: {
+      info: (...a) => logs.push(a.join(' ')),
+      warn: (...a) => logs.push(`WARN ${a.join(' ')}`),
+      error: (...a) => logs.push(`ERR ${a.join(' ')}`)
+    },
+    timers: {
+      setTimeout: (fn, ms) => {
+        timers.timeouts.push(ms);
+        return { unref: () => {} };
+      },
+      clearTimeout: () => {},
+      setInterval: (fn, ms) => {
+        timers.intervals.push(ms);
+        return { unref: () => {} };
+      },
+      clearInterval: () => {}
+    },
+    ipc: { registerHandler: (ch, fn) => handlers.set(ch, fn), registerOn: () => {}, send: () => {} },
+    browser: withHook
+      ? {
+          addRequestFilter: (reg) => {
+            filter = reg;
+            return () => {
+              filter = null;
+            };
+          },
+          getRequestFilterStats: () => ({ blocked: { [hookStatsKey]: 7 }, evaluated: 42 }),
+          getProxyConfig: () => ({ mode: 'system', protocol: 'http', host: '', bypass: '' })
+        }
+      : {},
+    onDispose: (fn) => disposers.push(fn),
+    require: () => {
+      throw new Error('no electron in unit test');
+    },
+    shell: {},
+    assistant: {},
+    notify: () => {}
+  };
+  return {
+    ctx,
+    handlers,
+    logs,
+    timers,
+    disposers,
+    get filter() {
+      return filter;
+    }
+  };
+}
+
+test('main entry: hookStats reads the manifest-id key and logs the global-fetch fallback', async () => {
+  await withTempDir(async (dir) => {
+    process.env.MIR_ADBLOCK_DATA_DIR = dir;
+    const mock = makeMockCtx(dir);
+    const res = await activate(mock.ctx);
+    assert.equal(res.supported, true);
+
+    const state = await mock.handlers.get('adblock:state')();
+    assert.equal(state.ok, true);
+    assert.equal(state.data.hookStats.blockedByThisPlugin, 7);
+    assert.equal(state.data.hookStats.evaluated, 42);
+
+    // the fallback fetch is announced (not silent) so proxy bypass is diagnosable
+    assert.equal(
+      mock.logs.some((line) => line.includes('NOT the session network stack')),
+      true
+    );
+    // hook registered with the contract shape
+    assert.equal(mock.filter.id, 'adblock');
+    assert.deepEqual(mock.filter.urls, ['*://*/*']);
+    // automatic refresh scheduled when the hook exists: stats interval + daily interval + startup timeout
+    assert.equal(mock.timers.intervals.length, 2);
+    assert.equal(mock.timers.timeouts.length, 1);
+
+    mock.disposers.forEach((fn) => fn());
+    await deactivate();
+    assert.equal(mock.filter, null);
+    delete process.env.MIR_ADBLOCK_DATA_DIR;
+  });
+});
+
+test('main entry: unsupported MIR schedules no automatic refresh but still allows manual update', async () => {
+  await withTempDir(async (dir) => {
+    process.env.MIR_ADBLOCK_DATA_DIR = dir;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error('offline');
+    };
+    try {
+      const mock = makeMockCtx(dir, { withHook: false });
+      const res = await activate(mock.ctx);
+      assert.equal(res.supported, false);
+      // only the stats-flush interval is registered (no daily refresh, no startup refresh)
+      assert.equal(mock.timers.intervals.length, 1);
+      assert.equal(mock.timers.timeouts.length, 0);
+      assert.equal(
+        mock.logs.some((line) => line.includes('automatic rule refresh is disabled')),
+        true
+      );
+      // manual refresh is still wired: it fails per-source (offline) but reports instead of throwing
+      const manual = await mock.handlers.get('adblock:refresh')();
+      assert.equal(manual.ok, true);
+      assert.equal(manual.data.sources.every((s) => Boolean(s.error)), true);
+      const state = await mock.handlers.get('adblock:state')();
+      assert.equal(state.data.supported, false);
+
+      mock.disposers.forEach((fn) => fn());
+      await deactivate();
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete process.env.MIR_ADBLOCK_DATA_DIR;
+    }
+  });
+});
+
+test('normalizeResourceType maps Electron cspReport', () => {
+  assert.equal(normalizeResourceType('cspReport'), 'csp_report');
+  assert.equal(normalizeResourceType('csp_report'), 'csp_report');
+});
+
+test('i18n: error / rule-count lines keep punctuation inside the locale table', () => {
+  setLocale('zh-CN');
+  assert.equal(t('lastErrorLine', { error: 'boom' }), '上次错误：boom');
+  assert.equal(t('ruleCountLine', { total: '10', network: '8' }), '10（网络规则 8）');
+  assert.equal(t('sourceErrorText', { error: 'HTTP 500' }), '失败：HTTP 500');
+  setLocale('en');
+  assert.equal(t('lastErrorLine', { error: 'boom' }), 'Last error: boom');
+  assert.equal(t('ruleCountLine', { total: '10', network: '8' }), '10 (network: 8)');
+  assert.equal(t('sourceErrorText', { error: 'HTTP 500' }), 'failed: HTTP 500');
+  // no full-width CJK punctuation leaks into the English strings
+  for (const key of ['lastErrorLine', 'ruleCountLine', 'sourceErrorText']) {
+    assert.equal(/[：（），。]/.test(t(key, { error: 'x', total: '1', network: '1' })), false, key);
+  }
+  setLocale(null);
 });

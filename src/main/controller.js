@@ -8,12 +8,14 @@
 
 import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import {
   buildEngine,
   countRules,
   deserializeEngine,
   hostOf,
   matchRequest,
+  pageUrlOf,
   serializeEngine
 } from '../shared/engine.js';
 import { BUILTIN_RULES, BUILTIN_SNAPSHOT_VERSION } from '../shared/builtin-rules.js';
@@ -23,6 +25,81 @@ import { isWhitelisted } from '../shared/store.js';
 export const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 45 * 1000;
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
+
+/** Unique temp-file name so concurrent writers never clobber each other's `.tmp`. */
+function tmpPathFor(target) {
+  return `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+}
+
+/**
+ * Read a response body as UTF-8 text while enforcing a byte budget.
+ *
+ * 1) `Content-Length` is checked *before* reading anything (declared size over budget →
+ *    caller aborts immediately, no body downloaded).
+ * 2) When the response is streamed (`res.body.getReader()`), the running byte count is
+ *    checked on every chunk and the stream is cancelled as soon as it crosses the limit
+ *    — so a missing / lying `Content-Length` can't make us buffer an unbounded body.
+ */
+async function readTextWithLimit(res, limit, onOverLimit) {
+  const declared = Number(res?.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    try {
+      onOverLimit?.();
+    } catch {
+      // ignore
+    }
+    throw new Error('response too large');
+  }
+
+  const body = res?.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let total = 0;
+    let text = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += chunk.byteLength;
+        if (total > limit) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          try {
+            onOverLimit?.();
+          } catch {
+            // ignore
+          }
+          throw new Error('response too large');
+        }
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+      return text;
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > limit) {
+    try {
+      onOverLimit?.();
+    } catch {
+      // ignore
+    }
+    throw new Error('response too large');
+  }
+  return text;
+}
 
 const ENGINE_FILE = 'engine.bin';
 const META_FILE = 'engine-meta.json';
@@ -90,8 +167,24 @@ export class AdblockController {
     this.meta = { ...EMPTY_META, sources: {} };
     this.supported = false;
     this.refreshing = null;
+    /** Serialises every write path (refresh / source toggle) so no two rebuilds race. */
+    this.queue = Promise.resolve();
     this.lastError = null;
     this.disposed = false;
+  }
+
+  /**
+   * Run `fn` exclusively: every engine rebuild (scheduled refresh, manual refresh, source
+   * toggle) goes through this queue, so `engine.bin` / `engine-meta.json` are never written
+   * concurrently and an in-flight rebuild is always finished before the next one starts.
+   */
+  enqueue(fn) {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
   setSupported(supported) {
@@ -129,7 +222,7 @@ export class AdblockController {
 
   async writeMeta(meta) {
     await this.ensureDirs();
-    const tmp = `${this.metaPath}.tmp`;
+    const tmp = tmpPathFor(this.metaPath);
     await fsp.writeFile(tmp, JSON.stringify(meta, null, 2), 'utf8');
     await fsp.rename(tmp, this.metaPath);
   }
@@ -145,7 +238,7 @@ export class AdblockController {
   async writeSourceText(id, text) {
     await this.ensureDirs();
     const target = this.sourcePath(id);
-    const tmp = `${target}.tmp`;
+    const tmp = tmpPathFor(target);
     await fsp.writeFile(tmp, text, 'utf8');
     await fsp.rename(tmp, target);
   }
@@ -206,7 +299,7 @@ export class AdblockController {
     await this.ensureDirs();
     try {
       const serialized = serializeEngine(engine);
-      const tmp = `${this.enginePath}.tmp`;
+      const tmp = tmpPathFor(this.enginePath);
       await fsp.writeFile(tmp, Buffer.from(serialized));
       await fsp.rename(tmp, this.enginePath);
       await this.writeMeta(this.meta);
@@ -286,12 +379,17 @@ export class AdblockController {
       if (status < 200 || status >= 300) {
         return { changed: false, text: cached ?? null, error: `HTTP ${status || 'error'}` };
       }
-      const text = await res.text();
+      // Byte budget is enforced while reading: Content-Length first (abort without
+      // downloading), then the streaming byte count (cancel the stream on overrun).
+      const text = await readTextWithLimit(res, MAX_SOURCE_BYTES, () => {
+        try {
+          controller?.abort();
+        } catch {
+          // ignore
+        }
+      });
       if (!text || !text.trim()) {
         return { changed: false, text: cached ?? null, error: 'empty response' };
-      }
-      if (text.length > MAX_SOURCE_BYTES) {
-        return { changed: false, text: cached ?? null, error: 'response too large' };
       }
       const changed = cached == null || cached !== text;
       if (changed) await this.writeSourceText(source.id, text);
@@ -320,11 +418,12 @@ export class AdblockController {
 
   /**
    * Refresh every enabled source (conditional requests unless `force`), then recompile.
-   * Concurrent calls share the same in-flight promise.
+   * Concurrent calls share the same in-flight promise; the actual work runs inside the
+   * exclusive queue so it can never overlap with a source toggle's rebuild.
    */
   async refresh({ force = false } = {}) {
     if (this.refreshing) return this.refreshing;
-    this.refreshing = this._refresh({ force }).finally(() => {
+    this.refreshing = this.enqueue(() => this._refresh({ force })).finally(() => {
       this.refreshing = null;
     });
     return this.refreshing;
@@ -413,19 +512,23 @@ export class AdblockController {
   async setSourceEnabled(id, enabled) {
     const source = getSource(id);
     if (!source) throw new Error(`unknown source: ${id}`);
-    this.store.setSourceEnabled(id, enabled);
-    if (enabled) {
-      const cached = await this.readSourceText(id);
-      if (cached == null) {
-        const res = await this.fetchSource(source, { force: true });
-        if (res.error) {
-          this.meta.sources[id] = { ...(this.meta.sources[id] || {}), error: res.error };
+    // Same exclusive queue as refresh(): toggling while a scheduled refresh is rebuilding
+    // must wait for it instead of writing engine.bin / engine-meta.json concurrently.
+    return this.enqueue(async () => {
+      this.store.setSourceEnabled(id, enabled);
+      if (enabled) {
+        const cached = await this.readSourceText(id);
+        if (cached == null) {
+          const res = await this.fetchSource(source, { force: true });
+          if (res.error) {
+            this.meta.sources[id] = { ...(this.meta.sources[id] || {}), error: res.error };
+          }
         }
       }
-    }
-    await this.rebuildFromCache({ persist: true });
-    await this.writeMeta(this.meta).catch(() => {});
-    return this.getStatus();
+      await this.rebuildFromCache({ persist: true });
+      await this.writeMeta(this.meta).catch(() => {});
+      return this.getStatus();
+    });
   }
 
   // ------------------------------------------------------------------ matching
@@ -444,7 +547,7 @@ export class AdblockController {
 
     const host = hostOf(url);
     if (!host) return undefined;
-    const sourceHost = hostOf(details?.sourceUrl || details?.referrer || details?.initiator || '');
+    const sourceHost = hostOf(pageUrlOf(details));
 
     if (isWhitelisted(host, config) || (sourceHost && isWhitelisted(sourceHost, config))) {
       return undefined;

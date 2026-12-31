@@ -45,8 +45,12 @@ function createSessionFetch(ctx) {
     ctx.logger?.warn?.(`[mir-adblock] session fetch unavailable: ${err?.message || err}`);
   }
   if (typeof globalThis.fetch === 'function') {
+    ctx.logger?.warn?.(
+      '[mir-adblock] falling back to Node global fetch — NOT the session network stack, so a configured proxy may be bypassed'
+    );
     return (url, init) => globalThis.fetch(url, init);
   }
+  ctx.logger?.warn?.('[mir-adblock] no fetch implementation available — filter lists cannot be downloaded');
   return null;
 }
 
@@ -65,9 +69,12 @@ function readHookStats(ctx) {
     const stats = ctx.browser?.getRequestFilterStats?.();
     if (!stats || typeof stats !== 'object') return null;
     const blocked = stats.blocked && typeof stats.blocked === 'object' ? stats.blocked : {};
+    // MIR keys the per-filter counters by the manifest id (`mir-adblock`), not by the
+    // filter's own id — prefer ctx.pluginId and fall back to the constant.
+    const key = ctx.pluginId || 'mir-adblock';
     return {
       evaluated: Number(stats.evaluated) || 0,
-      blockedByThisPlugin: Number(blocked.adblock) || 0
+      blockedByThisPlugin: Number(blocked[key]) || 0
     };
   } catch {
     return null;
@@ -212,23 +219,33 @@ export async function activate(ctx) {
     }
   }, STATS_FLUSH_MS);
 
-  // Daily conditional refresh (ETag / If-Modified-Since keeps it cheap: 304s skip rebuild).
-  ctx.timers.setInterval(() => {
-    void controller
-      .refresh({ force: false })
-      .then(() => pushState())
-      .catch((err) => ctx.logger?.warn?.(`[mir-adblock] scheduled refresh failed: ${err?.message || err}`));
-  }, REFRESH_INTERVAL_MS);
+  // Automatic rule refresh only makes sense when the hook exists: on an older MIR the
+  // plugin blocks nothing, so we do NOT download ~4 MB of lists in the background.
+  // A manual "update now" from the panel is still allowed (button stays enabled) so the
+  // cache can be warmed before upgrading MIR.
+  if (supported) {
+    // Daily conditional refresh (ETag / If-Modified-Since keeps it cheap: 304s skip rebuild).
+    ctx.timers.setInterval(() => {
+      void controller
+        .refresh({ force: false })
+        .then(() => pushState())
+        .catch((err) => ctx.logger?.warn?.(`[mir-adblock] scheduled refresh failed: ${err?.message || err}`));
+    }, REFRESH_INTERVAL_MS);
 
-  // First pass shortly after activation: only if the cache is missing or older than a day.
-  ctx.timers.setTimeout(() => {
-    void controller
-      .refreshIfStale()
-      .then((res) => {
-        if (res && res.updated) return pushState();
-      })
-      .catch((err) => ctx.logger?.warn?.(`[mir-adblock] startup refresh failed: ${err?.message || err}`));
-  }, STARTUP_REFRESH_DELAY_MS);
+    // First pass shortly after activation: only if the cache is missing or older than a day.
+    ctx.timers.setTimeout(() => {
+      void controller
+        .refreshIfStale()
+        .then((res) => {
+          if (res && res.updated) return pushState();
+        })
+        .catch((err) => ctx.logger?.warn?.(`[mir-adblock] startup refresh failed: ${err?.message || err}`));
+    }, STARTUP_REFRESH_DELAY_MS);
+  } else {
+    ctx.logger?.info?.(
+      '[mir-adblock] request-filter hook unavailable — automatic rule refresh is disabled (manual update still works)'
+    );
+  }
 
   ctx.onDispose?.(() => {
     try {

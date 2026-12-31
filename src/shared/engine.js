@@ -99,6 +99,7 @@ export function normalizeResourceType(raw) {
     case 'web_socket':
       return 'websocket';
     case 'csp_report':
+    case 'cspreport':
       return 'csp_report';
     default:
       return 'other';
@@ -106,20 +107,34 @@ export function normalizeResourceType(raw) {
 }
 
 /**
+ * Page URL that initiated the request (used as the engine's `sourceUrl`, i.e. the
+ * `$third-party` / `$domain=` context and the "allow this site" whitelist key).
+ *
+ * Order matters: MIR fills `frameUrl` with `details.referrer || details.frame?.url`,
+ * which is the most reliable page URL; `sourceUrl` / `referrer` / `initiator` are kept
+ * as fallbacks for other hook shapes / older MIR builds.
+ */
+export function pageUrlOf(details = {}) {
+  const d = details && typeof details === 'object' ? details : {};
+  for (const key of ['frameUrl', 'sourceUrl', 'referrer', 'initiator']) {
+    const value = d[key];
+    if (typeof value === 'string' && value) return value;
+  }
+  return '';
+}
+
+/**
  * Synchronous match. `request` is whatever MIR's request-filter hook hands us:
- * we only rely on `url`, and read optional `sourceUrl` / `referrer` / `resourceType`.
+ * we rely on `url`, and read the page URL via `pageUrlOf()` (frameUrl → sourceUrl →
+ * referrer → initiator) plus the optional `resourceType`.
  *
  * @returns {{ block: boolean, filter: string | null, exception: string | null }}
  */
 export function matchRequest(engine, details = {}) {
-  const url = typeof details.url === 'string' ? details.url : '';
+  const url = typeof details?.url === 'string' ? details.url : '';
   if (!engine || !url) return { block: false, filter: null, exception: null };
 
-  const sourceUrl =
-    (typeof details.sourceUrl === 'string' && details.sourceUrl) ||
-    (typeof details.referrer === 'string' && details.referrer) ||
-    (typeof details.initiator === 'string' && details.initiator) ||
-    undefined;
+  const sourceUrl = pageUrlOf(details) || undefined;
 
   const type = normalizeResourceType(details.resourceType ?? details.type);
   const requestId = details.id != null ? String(details.id) : '0';

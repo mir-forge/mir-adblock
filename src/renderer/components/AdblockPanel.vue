@@ -2,7 +2,7 @@
   <div class="ma-root">
     <header class="ma-bar">
       <span class="ma-brand">🛡 {{ t('title') }}</span>
-      <button class="ma-btn" type="button" :disabled="busy || !state.supported" @click="refresh">
+      <button class="ma-btn" type="button" :disabled="busy" @click="refresh">
         {{ busy ? t('refreshing') : t('refresh') }}
       </button>
       <span class="ma-hint">{{ headerHint }}</span>
@@ -38,7 +38,7 @@
           <span>{{ updatedText }}</span>
         </p>
         <p v-if="engine.builtin" class="ma-line ma-dim">{{ t('builtinHint') }}</p>
-        <p v-if="engine.lastError" class="ma-line ma-error">{{ t('lastError') }}：{{ engine.lastError }}</p>
+        <p v-if="engine.lastError" class="ma-line ma-error">{{ t('lastErrorLine', { error: engine.lastError }) }}</p>
 
         <!-- switch -->
         <section class="ma-section">
@@ -126,10 +126,7 @@
             </li>
             <li>
               <span class="ma-k">{{ t('rules') }}</span>
-              <span class="ma-v">
-                {{ formatNumber(ruleTotal) }}
-                <span class="ma-dim">（{{ t('networkFilters') }} {{ formatNumber(engine.ruleCount.networkFilters) }}）</span>
-              </span>
+              <span class="ma-v">{{ ruleCountText }}</span>
             </li>
             <li>
               <span class="ma-k">{{ t('updatedAt') }}</span>
@@ -156,7 +153,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import { invoke, notify, onChanged } from '../api';
+import { invoke, notify, onChanged, getPluginContext } from '../api';
 import { t } from '../i18n';
 
 const state = reactive({
@@ -188,11 +185,34 @@ const draftTemporary = ref(false);
 let offChanged = null;
 let refreshTimer = null;
 
+/** Polling is only useful while the panel is actually on screen (MIR may prewarm it hidden). */
+function isPanelVisible() {
+  if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') {
+    return false;
+  }
+  try {
+    const panels = getPluginContext()?.panels;
+    if (panels && typeof panels.getActiveGlobalId === 'function') {
+      return panels.getActiveGlobalId() === 'mir-adblock';
+    }
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
 const engine = computed(() => state.engine || {});
 const ruleTotal = computed(() => Number(engine.value?.ruleCount?.total) || 0);
 const hasTemporary = computed(() => (state.whitelist || []).some((w) => w.temporary));
 
 const engineKindText = computed(() => (engine.value?.builtin ? t('engineBuiltin') : t('engineFull')));
+
+const ruleCountText = computed(() =>
+  t('ruleCountLine', {
+    total: formatNumber(ruleTotal.value),
+    network: formatNumber(engine.value?.ruleCount?.networkFilters)
+  })
+);
 
 const headerHint = computed(() => {
   if (!state.supported) return t('unsupported');
@@ -242,7 +262,7 @@ function formatTime(ts) {
 }
 
 function sourceStateText(source) {
-  if (source.error) return `${t('sourceError')}：${source.error}`;
+  if (source.error) return t('sourceErrorText', { error: source.error });
   if (!source.enabled) return t('disabledSource');
   if (!source.fetchedAt) return t('notFetched');
   return `${t('fetched')} · ${formatTime(source.fetchedAt)}`;
@@ -348,15 +368,27 @@ function onRefreshEvent() {
   void refresh();
 }
 
+async function pollState() {
+  if (!isPanelVisible()) return;
+  try {
+    applyState(await invoke('adblock:state'));
+  } catch {
+    // panel may be detached; ignore
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') void pollState();
+}
+
 onMounted(async () => {
   await load();
   offChanged = onChanged((next) => applyState(next));
   window.addEventListener('mir-adblock:refresh', onRefreshEvent);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
   // Counters change without a push (hot path only bumps memory), so poll gently while visible.
   refreshTimer = setInterval(() => {
-    void invoke('adblock:state')
-      .then((next) => applyState(next))
-      .catch(() => {});
+    void pollState();
   }, 5000);
 });
 
@@ -367,6 +399,7 @@ onBeforeUnmount(() => {
     // ignore
   }
   window.removeEventListener('mir-adblock:refresh', onRefreshEvent);
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = null;
 });

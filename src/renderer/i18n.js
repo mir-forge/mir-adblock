@@ -2,11 +2,9 @@
  * Tiny zh-CN / en message table for the panel.
  *
  * MIR's plugin API has no per-plugin i18n registry (plugins ship their own strings), so
- * we follow MIR's UI language (`ctx.app.stores.settings.settings.language`) and fall back
- * to `navigator.language`.
+ * we follow MIR's UI language (`ctx.app.stores.settings.settings.language`, re-read on
+ * every `t()` call) and fall back to `navigator.language`.
  */
-
-import { ref } from 'vue';
 
 const MESSAGES = {
   'zh-CN': {
@@ -40,7 +38,9 @@ const MESSAGES = {
     engineReady: '已就绪',
     engineNotReady: '未就绪',
     status: '状态',
-    networkFilters: '网络规则',
+    lastErrorLine: '上次错误：{error}',
+    ruleCountLine: '{total}（网络规则 {network}）',
+    sourceErrorText: '失败：{error}',
     engineBuiltin: '内置快照',
     engineFull: '完整规则',
     lastAttempt: '上次尝试',
@@ -90,7 +90,9 @@ const MESSAGES = {
     engineReady: 'Ready',
     engineNotReady: 'Not ready',
     status: 'Status',
-    networkFilters: 'network',
+    lastErrorLine: 'Last error: {error}',
+    ruleCountLine: '{total} (network: {network})',
+    sourceErrorText: 'failed: {error}',
     engineBuiltin: 'Bundled snapshot',
     engineFull: 'Full lists',
     lastAttempt: 'Last attempt',
@@ -111,25 +113,42 @@ const MESSAGES = {
   }
 };
 
-export const locale = ref('zh-CN');
+import { getPluginContext } from './api.js';
 
-export function detectLocale(ctx) {
+// Explicit override (tests / manual switch). `null` = resolve dynamically on every call.
+let localeOverride = null;
+
+function readCtxLocale(ctx) {
   try {
     const lang = ctx?.app?.stores?.settings?.settings?.language;
     if (lang === 'en' || lang === 'zh-CN') return lang;
   } catch {
     // ignore
   }
+  return null;
+}
+
+/**
+ * Resolve the UI language. Read on every `t()` call so switching MIR's language updates
+ * the panel on the next render (the settings store is reactive, so the template re-renders).
+ */
+export function detectLocale(ctx = getPluginContext()) {
+  const fromCtx = readCtxLocale(ctx);
+  if (fromCtx) return fromCtx;
   const nav = typeof navigator !== 'undefined' ? String(navigator.language || '') : '';
   return nav.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 }
 
 export function setLocale(next) {
-  locale.value = next === 'en' ? 'en' : 'zh-CN';
+  localeOverride = next === 'en' ? 'en' : next === 'zh-CN' ? 'zh-CN' : null;
+}
+
+export function currentLocale() {
+  return localeOverride || detectLocale();
 }
 
 export function t(key, params) {
-  const table = MESSAGES[locale.value] || MESSAGES['zh-CN'];
+  const table = MESSAGES[currentLocale()] || MESSAGES['zh-CN'];
   let text = table[key];
   if (text == null) text = MESSAGES['zh-CN'][key] ?? key;
   if (params && typeof params === 'object') {
@@ -139,5 +158,5 @@ export function t(key, params) {
 }
 
 export function useI18n() {
-  return { locale, t };
+  return { t, currentLocale };
 }
