@@ -1,6 +1,6 @@
 {
   "name": "mir-adblock",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MIR adblock plugin: request-level ad/tracker blocking in the built-in browser via the MIR session request-filter hook, with filter-list toggles, per-site allowlist and a compact side panel.",
   "type": "module",
   "main": "main-main.js",
